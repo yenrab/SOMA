@@ -1,0 +1,102 @@
+// homa_grant: the receiver's grant scheduler. Pure.
+//
+// Homa's receiver decides which incoming messages may send more. It ranks the messages that still need
+// grants by the bytes they have left to receive, fewest first (SRPT), and grants to the first
+// overcommit of them at once, so that the link stays busy even when a sender is slow to respond. Each
+// granted message may have rtt_bytes outstanding: received + rtt_bytes, capped at its length. The best
+// ranked message gets the highest scheduled priority (max_sched_prio), the next one less, down to 0.
+// Messages past the overcommit get no grant until one ahead of them finishes.
+
+export plan/4;
+
+fn min2(a: int64, b: int64) -> int64 {
+    case a < b of { true -> a; false -> b }
+}
+
+fn max2(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+// a goes before b: fewer bytes left, then the smaller key (the older message).
+fn before(a: { key: int64, length: int64, received: int64, granted: int64 }, b: { key: int64, length: int64, received: int64, granted: int64 }) -> boolean {
+    ra: int64 <- a.length - a.received;
+    rb: int64 <- b.length - b.received;
+    ra < rb or (ra == rb and a.key < b.key)
+}
+
+fn insert(xs: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)], c: { key: int64, length: int64, received: int64, granted: int64 }) -> List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                out: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] <- prepend[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)](c, xs)
+            produces
+                pure out
+            end
+        };
+        [x: { key: int64, length: int64, received: int64, granted: int64 }, rest: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)]] -> case before(c, x) of {
+            true -> {
+                sequence proc[mem(normal)]
+                    out: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] <- prepend[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)](c, xs)
+                produces
+                    pure out
+                end
+            };
+            false -> {
+                sequence proc[mem(normal)]
+                    out: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] <- prepend[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)](x, insert(rest, c))
+                produces
+                    pure out
+                end
+            }
+        }
+    }
+}
+
+fn sorted(xs: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)]) -> List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] {
+    case xs of {
+        []: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] -> xs;
+        [x: { key: int64, length: int64, received: int64, granted: int64 }, rest: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)]] -> insert(sorted(rest), x)
+    }
+}
+
+fn grants(ranked: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)], rank: int64, p: { rtt_bytes: int64, overcommit: int64, max_sched_prio: int64 }) -> List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] {
+    case ranked of {
+        []: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                none: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] <- empty[{ key: int64, offset: int64, priority: int64 }, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        [c: { key: int64, length: int64, received: int64, granted: int64 }, rest: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)]] -> case rank >= p.overcommit of {
+            true -> {
+                sequence proc[mem(normal)]
+                    none: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] <- empty[{ key: int64, offset: int64, priority: int64 }, mem(normal)]()
+                produces
+                    pure none
+                end
+            };
+            false -> {
+                target: int64 <- min2(c.length, c.received + p.rtt_bytes);
+                later: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] <- grants(rest, rank + 1, p);
+                case target > c.granted of {
+                    false -> later;
+                    true -> {
+                        sequence proc[mem(normal)]
+                            out: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] <- prepend[{ key: int64, offset: int64, priority: int64 }, mem(normal)]({ key: c.key, offset: target, priority: max2(0, p.max_sched_prio - rank) }, later)
+                        produces
+                            pure out
+                        end
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The grants to send now. Each candidate is an incoming message that still needs grants: its key, its
+// length, the bytes received and how far it is already granted. Answers one { key, offset, priority }
+// for each of the best overcommit candidates whose grant should grow, best first.
+fn plan(candidates: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)], rtt_bytes: int64, overcommit: int64, max_sched_prio: int64) -> List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] {
+    grants(sorted(candidates), 0, { rtt_bytes: rtt_bytes, overcommit: overcommit, max_sched_prio: max_sched_prio })
+}

@@ -1,0 +1,344 @@
+// homa_wire: the Homa packet formats, byte for byte as the Linux implementation defines them
+// (PlatformLab/HomaModule, homa_wire.h). Homa runs directly on IP as protocol 146 (homa_ipv4@proto_homa/0);
+// these bytes are the IP payload. Pure: encode builds the bytes of one packet and decode reads them back.
+//
+// Every integer is big-endian. Every packet starts with the 28-byte common header, laid out like a TCP
+// header so that NICs can segment Homa DATA packets as if they were TCP (TSO):
+//
+//    0 u16 sport         sender's Homa port
+//    2 u16 dport         receiver's Homa port
+//    4 u32 sequence      unused by Homa (0)
+//    8 u8[3] ack         unused by Homa (0)
+//   11 u8  type          0x10 DATA, 0x11 GRANT, 0x12 RESEND, 0x13 RPC_UNKNOWN, 0x14 BUSY,
+//                        0x15 CUTOFFS, 0x16 FREEZE, 0x17 NEED_ACK, 0x18 ACK
+//   12 u8  doff          high 4 bits: header length in 4-byte words, as Linux sends it: 13 for DATA
+//                        (the DATA header without its segment header), 5 for the others
+//   13 u8  flags         0x06, as Linux sends it (TCP flags; meaningful only under TCP hijacking)
+//   14 u16 window        0
+//   16 u16 checksum      0 (Linux leaves an offload value here; no receiver checks it)
+//   18 u16 urgent        0xB97D, HOMA_HIJACK_URGENT: the mark by which Linux knows its own packets
+//   20 u64 sender_id     the RPC's id on the sender. A set low bit means the sender is the RPC's server;
+//                        the receiver's own id for the RPC is sender_id with the low bit flipped (local_id/1).
+//
+// Then, by type:
+//
+//   DATA      28 u32 msg_length, 32 u32 incoming, 36 u64 ack.client_id, 44 u16 ack.server_port,
+//             46 u16 cutoff_version, 48 u8 retransmit, 49 u8[3] pad, 52 u32 offset, 56.. message bytes
+//   GRANT     28 u32 offset, 32 u8 priority                                           (33 bytes)
+//   RESEND    28 u32 offset, 32 u32 length (0xFFFFFFFF: everything), 36 u8 priority     (37 bytes)
+//   CUTOFFS   28 u32[8] unscheduled cutoffs, 60 u16 cutoff_version                    (62 bytes)
+//   ACK       28 u16 num_acks, 30 5 x { u64 client_id, u16 server_port }              (80 bytes)
+//   RPC_UNKNOWN, BUSY, FREEZE, NEED_ACK: the common header only                       (28 bytes)
+
+use homa_bytes;
+
+export common_size/0;
+export data_header_size/0;
+export max_acks/0;
+export max_priorities/0;
+export local_id/1;
+export is_client_id/1;
+export type_code/1;
+export encode_data/3;
+export encode_grant/2;
+export encode_resend/2;
+export encode_control/2;
+export encode_cutoffs/2;
+export encode_ack/2;
+export decode/1;
+
+fn common_size() -> int64 {
+    28
+}
+
+fn data_header_size() -> int64 {
+    56
+}
+
+fn max_acks() -> int64 {
+    5
+}
+
+fn max_priorities() -> int64 {
+    8
+}
+
+// The receiver's id for an RPC whose packet carried sender_id: the low bit flipped.
+fn local_id(sender_id: int64) -> int64 {
+    case sender_id % 2 == 0 of {
+        true -> sender_id + 1;
+        false -> sender_id - 1
+    }
+}
+
+// Client ids are even; the server's id for the same RPC is odd.
+fn is_client_id(id: int64) -> boolean {
+    id % 2 == 0
+}
+
+// The type byte of each kind; 0 for an atom that names no kind.
+fn type_code(kind: atom) -> int64 {
+    case kind of {
+        :data -> 16;
+        :grant -> 17;
+        :resend -> 18;
+        :rpc_unknown -> 19;
+        :busy -> 20;
+        :cutoffs -> 21;
+        :freeze -> 22;
+        :need_ack -> 23;
+        :ack -> 24;
+        _: atom -> 0
+    }
+}
+
+// ---- encoding ---------------------------------------------------------------------------------
+
+fn doff_of(kind: atom) -> int64 {
+    case kind of {
+        :data -> 208;
+        _: atom -> 80
+    }
+}
+
+fn common(kind: atom, c: { sport: int64, dport: int64, sender_id: int64 }) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [homa_bytes@be16(c.sport), homa_bytes@be16(c.dport), homa_bytes@zeros(7), homa_bytes@u8(type_code(kind)), homa_bytes@u8(doff_of(kind)), homa_bytes@u8(6), homa_bytes@zeros(4), homa_bytes@be16(47485), homa_bytes@be64(c.sender_id)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+fn flag(b: boolean) -> int64 {
+    case b of {
+        true -> 1;
+        false -> 0
+    }
+}
+
+// One DATA packet: the segment of the message that starts at d.offset, followed by its bytes.
+// d.ack_client_id 0 means the packet carries no ack.
+fn encode_data(c: { sport: int64, dport: int64, sender_id: int64 }, d: { msg_length: int64, incoming: int64, ack_client_id: int64, ack_server_port: int64, cutoff_version: int64, retransmit: boolean, offset: int64 }, payload: string) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [common(:data, c), homa_bytes@be32(d.msg_length), homa_bytes@be32(d.incoming), homa_bytes@be64(d.ack_client_id), homa_bytes@be16(d.ack_server_port), homa_bytes@be16(d.cutoff_version), homa_bytes@u8(flag(d.retransmit)), homa_bytes@zeros(3), homa_bytes@be32(d.offset), payload]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+fn encode_grant(c: { sport: int64, dport: int64, sender_id: int64 }, g: { offset: int64, priority: int64 }) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [common(:grant, c), homa_bytes@be32(g.offset), homa_bytes@u8(g.priority)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+// r.length -1 asks for everything sent so far (sent as 0xFFFFFFFF).
+fn encode_resend(c: { sport: int64, dport: int64, sender_id: int64 }, r: { offset: int64, length: int64, priority: int64 }) -> string {
+    wire_length: int64 <- case r.length < 0 of {
+        true -> 4294967295;
+        false -> r.length
+    };
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [common(:resend, c), homa_bytes@be32(r.offset), homa_bytes@be32(wire_length), homa_bytes@u8(r.priority)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+// A packet that is the common header alone: kind is :rpc_unknown, :busy, :freeze or :need_ack.
+fn encode_control(kind: atom, c: { sport: int64, dport: int64, sender_id: int64 }) -> string {
+    common(kind, c)
+}
+
+fn be32_all(xs: List[int64, mem(normal)]) -> List[string, mem(normal)] {
+    case xs of {
+        []: List[int64, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                none: List[string, mem(normal)] <- empty[string, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        [x: int64, rest: List[int64, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                out: List[string, mem(normal)] <- prepend[string, mem(normal)](homa_bytes@be32(x), be32_all(rest))
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+// k.cutoffs holds max_priorities/0 values: cutoffs[i] is the largest message that uses unscheduled
+// priority i, 0 meaning the priority is not used for unscheduled bytes (Linux's default is
+// 0 0 0 0 1000000 15000 2800 200: priorities 4 to 7 are unscheduled, 0 to 3 scheduled). A shorter list is padded with zeros, a longer one is cut.
+fn encode_cutoffs(c: { sport: int64, dport: int64, sender_id: int64 }, k: { cutoffs: List[int64, mem(normal)], cutoff_version: int64 }) -> string {
+    sequence proc[mem(normal)]
+        cuts: string <- homa_bytes@join(be32_all(k.cutoffs));
+        fitted: string <- homa_bytes@slice(homa_bytes@join2(cuts, homa_bytes@zeros(32)), 0, 32);
+        parts: List[string, mem(normal)] <- [common(:cutoffs, c), fitted, homa_bytes@be16(k.cutoff_version)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+fn ack_entries(acks: List[{ client_id: int64, server_port: int64 }, mem(normal)]) -> List[string, mem(normal)] {
+    case acks of {
+        []: List[{ client_id: int64, server_port: int64 }, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                none: List[string, mem(normal)] <- empty[string, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        [a: { client_id: int64, server_port: int64 }, rest: List[{ client_id: int64, server_port: int64 }, mem(normal)]] -> {
+            sequence proc[mem(normal)]
+                out: List[string, mem(normal)] <- prepend[string, mem(normal)](homa_bytes@join2(homa_bytes@be64(a.client_id), homa_bytes@be16(a.server_port)), ack_entries(rest))
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+// An ACK packet for up to max_acks/0 finished client RPCs; entries past the fifth are left out. The
+// packet is always 80 bytes, the unused entries zero.
+fn encode_ack(c: { sport: int64, dport: int64, sender_id: int64 }, acks: List[{ client_id: int64, server_port: int64 }, mem(normal)]) -> string {
+    sequence proc[mem(normal)]
+        n: int64 <- length[{ client_id: int64, server_port: int64 }, mem(normal)](acks);
+        count: int64 <- case n > max_acks() of { true -> max_acks(); false -> n };
+        entries: string <- homa_bytes@slice(homa_bytes@join2(homa_bytes@join(ack_entries(acks)), homa_bytes@zeros(50)), 0, 50);
+        parts: List[string, mem(normal)] <- [common(:ack, c), homa_bytes@be16(count), entries]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+// ---- decoding ---------------------------------------------------------------------------------
+
+fn common_of(s: string) -> { sport: int64, dport: int64, sender_id: int64 } {
+    { sport: homa_bytes@rd16(s, 0), dport: homa_bytes@rd16(s, 2), sender_id: homa_bytes@rd64(s, 20) }
+}
+
+// The header size of each type code; 0 for a code that names no type.
+fn header_size(code: int64) -> int64 {
+    case code of {
+        16 -> 56;
+        17 -> 33;
+        18 -> 37;
+        19 -> 28;
+        20 -> 28;
+        21 -> 62;
+        22 -> 28;
+        23 -> 28;
+        24 -> 30;
+        _: int64 -> 0
+    }
+}
+
+fn cutoff_list(s: string, i: int64) -> List[int64, mem(normal)] {
+    case i >= max_priorities() of {
+        true -> {
+            sequence proc[mem(normal)]
+                none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        false -> {
+            sequence proc[mem(normal)]
+                out: List[int64, mem(normal)] <- prepend[int64, mem(normal)](homa_bytes@rd32(s, 28 + 4 * i), cutoff_list(s, i + 1))
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+fn ack_list(s: string, i: int64, count: int64) -> List[{ client_id: int64, server_port: int64 }, mem(normal)] {
+    case i >= count of {
+        true -> {
+            sequence proc[mem(normal)]
+                none: List[{ client_id: int64, server_port: int64 }, mem(normal)] <- empty[{ client_id: int64, server_port: int64 }, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        false -> {
+            sequence proc[mem(normal)]
+                base: int64 <- 30 + 10 * i;
+                a: { client_id: int64, server_port: int64 } <- { client_id: homa_bytes@rd64(s, base), server_port: homa_bytes@rd16(s, base + 8) };
+                out: List[{ client_id: int64, server_port: int64 }, mem(normal)] <- prepend[{ client_id: int64, server_port: int64 }, mem(normal)](a, ack_list(s, i + 1, count))
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+// One Homa packet (an IPv4 payload) in; the packet, or (:rejected, reason) with reason :too_short,
+// :unknown_type, :bad_id (a 64-bit id at or above 2^63), :bad_count (an ACK claiming more than
+// max_acks/0 entries, or more than it holds) or :bad_ack_id.
+fn decode(s: string) -> (:data, { sport: int64, dport: int64, sender_id: int64 }, { msg_length: int64, incoming: int64, ack_client_id: int64, ack_server_port: int64, cutoff_version: int64, retransmit: boolean, offset: int64 }, string) | (:grant, { sport: int64, dport: int64, sender_id: int64 }, { offset: int64, priority: int64 }) | (:resend, { sport: int64, dport: int64, sender_id: int64 }, { offset: int64, length: int64, priority: int64 }) | (:control, atom, { sport: int64, dport: int64, sender_id: int64 }) | (:cutoffs, { sport: int64, dport: int64, sender_id: int64 }, { cutoffs: List[int64, mem(normal)], cutoff_version: int64 }) | (:ack, { sport: int64, dport: int64, sender_id: int64 }, List[{ client_id: int64, server_port: int64 }, mem(normal)]) | (:rejected, atom) {
+    n: int64 <- length_bytes(s);
+    case n < common_size() of {
+        true -> (:rejected, :too_short);
+        false -> {
+            code: int64 <- homa_bytes@at(s, 11);
+            need: int64 <- header_size(code);
+            case need == 0 of {
+                true -> (:rejected, :unknown_type);
+                false -> case n < need of {
+                    true -> (:rejected, :too_short);
+                    false -> case homa_bytes@at(s, 20) >= 128 of {
+                        true -> (:rejected, :bad_id);
+                        false -> decode_body(s, n, code, common_of(s))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_body(s: string, n: int64, code: int64, c: { sport: int64, dport: int64, sender_id: int64 }) -> (:data, { sport: int64, dport: int64, sender_id: int64 }, { msg_length: int64, incoming: int64, ack_client_id: int64, ack_server_port: int64, cutoff_version: int64, retransmit: boolean, offset: int64 }, string) | (:grant, { sport: int64, dport: int64, sender_id: int64 }, { offset: int64, priority: int64 }) | (:resend, { sport: int64, dport: int64, sender_id: int64 }, { offset: int64, length: int64, priority: int64 }) | (:control, atom, { sport: int64, dport: int64, sender_id: int64 }) | (:cutoffs, { sport: int64, dport: int64, sender_id: int64 }, { cutoffs: List[int64, mem(normal)], cutoff_version: int64 }) | (:ack, { sport: int64, dport: int64, sender_id: int64 }, List[{ client_id: int64, server_port: int64 }, mem(normal)]) | (:rejected, atom) {
+    case code of {
+        16 -> case homa_bytes@at(s, 36) >= 128 of {
+            true -> (:rejected, :bad_ack_id);
+            false -> (:data, c, { msg_length: homa_bytes@rd32(s, 28), incoming: homa_bytes@rd32(s, 32), ack_client_id: homa_bytes@rd64(s, 36), ack_server_port: homa_bytes@rd16(s, 44), cutoff_version: homa_bytes@rd16(s, 46), retransmit: homa_bytes@at(s, 48) != 0, offset: homa_bytes@rd32(s, 52) }, homa_bytes@from(s, 56))
+        };
+        17 -> (:grant, c, { offset: homa_bytes@rd32(s, 28), priority: homa_bytes@at(s, 32) });
+        18 -> {
+            wire_length: int64 <- homa_bytes@rd32(s, 32);
+            length: int64 <- case wire_length == 4294967295 of {
+                true -> 0 - 1;
+                false -> wire_length
+            };
+            (:resend, c, { offset: homa_bytes@rd32(s, 28), length: length, priority: homa_bytes@at(s, 36) })
+        };
+        19 -> (:control, :rpc_unknown, c);
+        20 -> (:control, :busy, c);
+        21 -> (:cutoffs, c, { cutoffs: cutoff_list(s, 0), cutoff_version: homa_bytes@rd16(s, 60) });
+        22 -> (:control, :freeze, c);
+        23 -> (:control, :need_ack, c);
+        24 -> {
+            count: int64 <- homa_bytes@rd16(s, 28);
+            case count > max_acks() or n < 30 + 10 * count of {
+                true -> (:rejected, :bad_count);
+                false -> case acks_ids_ok(s, 0, count) of {
+                    false -> (:rejected, :bad_ack_id);
+                    true -> (:ack, c, ack_list(s, 0, count))
+                }
+            }
+        };
+        _: int64 -> (:rejected, :unknown_type)
+    }
+}
+
+fn acks_ids_ok(s: string, i: int64, count: int64) -> boolean {
+    case i >= count of {
+        true -> true;
+        false -> homa_bytes@at(s, 30 + 10 * i) < 128 and acks_ids_ok(s, i + 1, count)
+    }
+}

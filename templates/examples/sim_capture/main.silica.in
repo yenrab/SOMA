@@ -1,0 +1,179 @@
+// sim_capture: two Homa hosts on the simulated switch (homa_nic_sim). The client finds the server's
+// Ethernet address with ARP and sends it a Homa DATA packet in IPv4. The server checks it and asks the
+// switch to print everything it captured as a pcap file in hex. To look at the frames:
+//
+//   silica run . | ../../tools/extract_pcap.sh > capture.pcap
+//   tcpdump -nn -e -v -r capture.pcap        (or open capture.pcap in Wireshark)
+//
+// The program uses the extension the way its users will, installed into ext/homa/:
+//
+//   tools/package.sh
+//   cd examples/sim_capture
+//   silica install ../../dist/extension-homa.zip
+//   silica run .
+
+use homa_eth;
+use homa_arp;
+use homa_ipv4;
+use homa_wire;
+use homa_nic;
+use homa_nic_sim;
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println(report);
+        _: boolean <- cast_exit(70)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn mac_client() -> int64 { homa_eth@mac(2, 0, 0, 0, 0, 1) }
+fn mac_server() -> int64 { homa_eth@mac(2, 0, 0, 0, 0, 2) }
+fn ip_client() -> int64 { homa_ipv4@addr(10, 0, 0, 1) }
+fn ip_server() -> int64 { homa_ipv4@addr(10, 0, 0, 2) }
+
+fn finish(code: int64, st: «HS») -> (:no_reply, «HS») {
+    sequence proc[concurrency]
+        _: boolean <- cast_exit(code)
+    produces
+        pure (:no_reply, st)
+    end
+}
+
+fn with_cache(st: «HS», cache: List[{ ip: int64, mac: int64 }, mem(normal)]) -> «HS» {
+    { role: st.role, sim: st.sim, mac: st.mac, ip: st.ip, peer_ip: st.peer_ip, cache: cache }
+}
+
+fn send_frame(st: «HS», frame: string) -> (:no_reply, «HS») {
+    sequence proc[concurrency]
+        _: boolean <- homa_nic@transmit(st.sim, frame, self())
+    produces
+        pure (:no_reply, st)
+    end
+}
+
+fn ping_packet(st: «HS», dst_mac: int64) -> string {
+    homa: string <- homa_wire@encode_data({ sport: 40000, dport: 99, sender_id: 2 }, { msg_length: 4, incoming: 4, ack_client_id: 0, ack_server_port: 0, cutoff_version: 0, retransmit: false, offset: 0 }, "ping");
+    ip: string <- homa_ipv4@encode({ tos: homa_ipv4@tos_for_priority(7), ident: 1, ttl: 64, protocol: homa_ipv4@proto_homa(), src: st.ip, dst: st.peer_ip }, homa);
+    homa_eth@encode(dst_mac, st.mac, homa_eth@type_ipv4(), ip)
+}
+
+// The client: ask for the server's address when the link comes up, send the ping when it is known.
+fn client_link_up(st: «HS») -> (:no_reply, «HS») {
+    sequence proc[concurrency]
+        _: timer_ref <- send_after(3000, self(), :timeout impl ActorMessage {})
+    produces
+        pure send_frame(st, homa_eth@encode(homa_eth@broadcast(), st.mac, homa_eth@type_arp(), homa_arp@encode_request(st.mac, st.ip, st.peer_ip)))
+    end
+}
+
+fn client_arp(payload: string, st: «HS») -> (:no_reply, «HS») {
+    case homa_arp@decode(payload) of {
+        (:reply, f: { sha: int64, spa: int64, tha: int64, tpa: int64 }) -> case f.spa == st.peer_ip and f.tha == st.mac of {
+            true -> send_frame(with_cache(st, homa_arp@learn(st.cache, f.spa, f.sha)), ping_packet(st, f.sha));
+            false -> finish(11, st)
+        };
+        _: atom -> finish(12, st)
+    }
+}
+
+// The server: answer ARP for its address, check the ping and end the test.
+fn server_arp(payload: string, st: «HS») -> (:no_reply, «HS») {
+    case homa_arp@decode(payload) of {
+        (:request, f: { sha: int64, spa: int64, tha: int64, tpa: int64 }) -> case f.tpa == st.ip of {
+            true -> send_frame(st, homa_eth@encode(f.sha, st.mac, homa_eth@type_arp(), homa_arp@encode_reply(st.mac, st.ip, f.sha, f.spa)));
+            false -> finish(21, st)
+        };
+        _: atom -> finish(22, st)
+    }
+}
+
+fn ping_ok(homa: string) -> boolean {
+    case homa_wire@decode(homa) of {
+        (:data, c: { sport: int64, dport: int64, sender_id: int64 }, d: { msg_length: int64, incoming: int64, ack_client_id: int64, ack_server_port: int64, cutoff_version: int64, retransmit: boolean, offset: int64 }, bytes_in: string) -> c.dport == 99 and c.sender_id == 2 and d.msg_length == 4 and bytes_in == "ping";
+        _: atom -> false
+    }
+}
+
+fn server_ip(payload: string, st: «HS») -> (:no_reply, «HS») {
+    case homa_ipv4@decode(payload) of {
+        (:packet, h: { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, homa: string) -> case h.protocol == homa_ipv4@proto_homa() and h.src == st.peer_ip and h.dst == st.ip and h.tos == 224 and ping_ok(homa) of {
+            true -> {
+                sequence proc[concurrency]
+                    _: boolean <- cast(st.sim, (:dump_pcap, self()) impl ActorMessage {})
+                produces
+                    pure (:no_reply, st)
+                end
+            };
+            false -> finish(23, st)
+        };
+        (:rejected, _why: atom) -> finish(24, st)
+    }
+}
+
+fn on_rx(frame: string, st: «HS») -> (:no_reply, «HS») {
+    case homa_eth@decode(frame) of {
+        (:frame, h: { dst: int64, src: int64, ethertype: int64 }, payload: string) -> case st.role of {
+            :client -> case h.ethertype == homa_eth@type_arp() of {
+                true -> client_arp(payload, st);
+                false -> finish(13, st)
+            };
+            _: atom -> case h.ethertype == homa_eth@type_arp() of {
+                true -> server_arp(payload, st);
+                false -> server_ip(payload, st)
+            }
+        };
+        (:rejected, _why: atom) -> finish(30, st)
+    }
+}
+
+fn host(msg: «HM», st: «HS») -> (:no_reply, «HS») {
+    case msg of {
+        (:link_up, _m: int64, _mtu: int64) -> case st.role of {
+            :client -> client_link_up(st);
+            _: atom -> (:no_reply, st)
+        };
+        (:tx_credit, _n: int64) -> (:no_reply, st);
+        (:rx, frame: string) -> on_rx(frame, st);
+        (:link_down, _why: atom) -> finish(40, st);
+        (:sim_stats, _seen: int64, _forwarded: int64, _dropped: int64) -> (:no_reply, st);
+        (:dumped, _size: int64) -> finish(0, st);
+        :timeout -> finish(99, st)
+    }
+}
+
+fn host_state(role: atom, sim: actor_ref, m: int64, ip: int64, peer_ip: int64) -> «HS» {
+    { role: role, sim: sim, mac: m, ip: ip, peer_ip: peer_ip, cache: homa_arp@empty_cache() }
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        sim: actor_ref <- spawn(homa_nic_sim@initial(8), homa_nic_sim@switch, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        server: actor_ref <- spawn(host_state(:server, sim, mac_server(), ip_server(), ip_client()), host, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        client: actor_ref <- spawn(host_state(:client, sim, mac_client(), ip_client(), ip_server()), host, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+                _: boolean <- cast(sim, (:capture, true) impl ActorMessage {});
+        _: boolean <- homa_nic@attach(sim, server, mac_server());
+        _: boolean <- homa_nic@attach(sim, client, mac_client());
+        code: int64 <- wait_for_exit()
+    produces
+        pure case code == 0 of {
+            true -> :ok;
+            false -> {
+                sequence proc[device_io]
+                    _: atom <- print("sim_capture failed, code ");
+                    _: atom <- print_int64(code);
+                    _: atom <- println("")
+                produces
+                    pure :fail
+                end
+            }
+        }
+    end
+}

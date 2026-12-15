@@ -1,0 +1,135 @@
+// homa_outgoing: an outgoing Homa message and what of it to send next. Pure.
+//
+// The sender sends the first unscheduled bytes of a message at once and the rest only as the receiver
+// grants it. It keeps the message's bytes, how far it has sent (sent), how far it may send (granted), the
+// priority of the last grant (prio) and the ranges a RESEND asked it to send again (rexmit).
+//
+// The value is { data, length, sent, granted, prio, rexmit }; length -1 means no message (none/0).
+
+use homa_bytes;
+
+export none/0;
+export fresh/2;
+export is_none/1;
+export unsent/1;
+export has_work/1;
+export fully_sent/1;
+export next_chunk/2;
+export payload/3;
+export grant/3;
+export resend/3;
+export restart/2;
+
+fn none() -> { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } {
+    sequence proc[mem(normal)]
+        no_ranges: List[{ start: int64, stop: int64 }, mem(normal)] <- empty[{ start: int64, stop: int64 }, mem(normal)]()
+    produces
+        pure { data: "", length: 0 - 1, sent: 0, granted: 0, prio: 0, rexmit: no_ranges }
+    end
+}
+
+fn min2(a: int64, b: int64) -> int64 {
+    case a < b of { true -> a; false -> b }
+}
+
+fn max2(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+// A message whose first unscheduled bytes may be sent at once.
+fn fresh(data: string, unscheduled: int64) -> { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } {
+    sequence proc[mem(normal)]
+        no_ranges: List[{ start: int64, stop: int64 }, mem(normal)] <- empty[{ start: int64, stop: int64 }, mem(normal)]()
+    produces
+        pure { data: data, length: length_bytes(data), sent: 0, granted: min2(length_bytes(data), unscheduled), prio: 0, rexmit: no_ranges }
+    end
+}
+
+fn is_none(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> boolean {
+    m.length < 0
+}
+
+// Bytes not yet sent once: the sender's SRPT key.
+fn unsent(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> int64 {
+    m.length - m.sent
+}
+
+fn no_rexmit(rs: List[{ start: int64, stop: int64 }, mem(normal)]) -> boolean {
+    case rs of {
+        []: List[{ start: int64, stop: int64 }, mem(normal)] -> true;
+        [_r: { start: int64, stop: int64 }, _rest: List[{ start: int64, stop: int64 }, mem(normal)]] -> false
+    }
+}
+
+// True when a packet may be sent now: a retransmission, or granted bytes not yet sent.
+fn has_work(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> boolean {
+    m.length >= 0 and (not no_rexmit(m.rexmit) or m.sent < min2(m.granted, m.length))
+}
+
+fn fully_sent(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> boolean {
+    m.length >= 0 and m.sent >= m.length and no_rexmit(m.rexmit)
+}
+
+// The next packet's bytes [offset, stop), at most max_seg of them: a retransmission first, then new
+// granted bytes. Answers the range and the message with it taken, or :idle.
+fn next_chunk(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, max_seg: int64) -> (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle {
+    case m.rexmit of {
+        [r: { start: int64, stop: int64 }, rest: List[{ start: int64, stop: int64 }, mem(normal)]] -> {
+            e: int64 <- min2(r.stop, r.start + max_seg);
+            left: List[{ start: int64, stop: int64 }, mem(normal)] <- case e >= r.stop of {
+                true -> rest;
+                false -> {
+                    sequence proc[mem(normal)]
+                        out: List[{ start: int64, stop: int64 }, mem(normal)] <- prepend[{ start: int64, stop: int64 }, mem(normal)]({ start: e, stop: r.stop }, rest)
+                    produces
+                        pure out
+                    end
+                }
+            };
+            (:chunk, { offset: r.start, stop: e, retransmit: true }, { data: m.data, length: m.length, sent: m.sent, granted: m.granted, prio: m.prio, rexmit: left })
+        };
+        []: List[{ start: int64, stop: int64 }, mem(normal)] -> {
+            limit: int64 <- min2(m.granted, m.length);
+            case m.length < 0 or m.sent >= limit of {
+                true -> :idle;
+                false -> {
+                    e: int64 <- min2(limit, m.sent + max_seg);
+                    (:chunk, { offset: m.sent, stop: e, retransmit: false }, { data: m.data, length: m.length, sent: e, granted: m.granted, prio: m.prio, rexmit: m.rexmit })
+                }
+            }
+        }
+    }
+}
+
+// The message's bytes [offset, stop).
+fn payload(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, offset: int64, stop: int64) -> string {
+    homa_bytes@slice(m.data, offset, stop)
+}
+
+// The message after a GRANT: it may send below offset, at prio.
+fn grant(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, offset: int64, prio: int64) -> { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } {
+    { data: m.data, length: m.length, sent: m.sent, granted: max2(m.granted, min2(offset, m.length)), prio: prio, rexmit: m.rexmit }
+}
+
+// The message after a RESEND of length bytes from offset (length -1: everything sent so far). The part
+// already sent is queued for retransmission; a RESEND also grants what it asks for.
+fn resend(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, offset: int64, length: int64) -> { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } {
+    asked_end: int64 <- case length < 0 of { true -> m.sent; false -> min2(offset + length, m.length) };
+    e: int64 <- min2(asked_end, m.sent);
+    granted: int64 <- max2(m.granted, asked_end);
+    case e <= offset or m.length < 0 of {
+        true -> { data: m.data, length: m.length, sent: m.sent, granted: granted, prio: m.prio, rexmit: m.rexmit };
+        false -> {
+            sequence proc[mem(normal)]
+                rs: List[{ start: int64, stop: int64 }, mem(normal)] <- prepend[{ start: int64, stop: int64 }, mem(normal)]({ start: offset, stop: e }, m.rexmit)
+            produces
+                pure { data: m.data, length: m.length, sent: m.sent, granted: granted, prio: m.prio, rexmit: rs }
+            end
+        }
+    }
+}
+
+// The message to be sent again from the start (the receiver did not know the RPC).
+fn restart(m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, unscheduled: int64) -> { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } {
+    fresh(m.data, unscheduled)
+}

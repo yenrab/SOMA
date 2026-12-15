@@ -1,0 +1,77 @@
+// homa_eth: Ethernet II frames, without the frame check sequence (the NIC adds and strips the CRC, as a
+// NIC's DMA rings and pcap files both leave it out). Pure.
+//
+//    0 6 bytes destination address
+//    6 6 bytes source address
+//   12 u16     EtherType (0x0800 IPv4, 0x0806 ARP)
+//   14 ..      payload, padded with zeros to the 60-byte minimum frame
+//
+// An Ethernet address is an int64 holding the 48-bit value, first byte most significant:
+// 02:00:00:00:00:01 is 2199023255553.
+
+use homa_bytes;
+
+export header_size/0;
+export min_frame/0;
+export max_payload/0;
+export broadcast/0;
+export type_ipv4/0;
+export type_arp/0;
+export mac/6;
+export is_group/1;
+export encode/4;
+export decode/1;
+
+fn header_size() -> int64 {
+    14
+}
+
+fn min_frame() -> int64 {
+    60
+}
+
+// The largest payload of a standard frame (the IP MTU).
+fn max_payload() -> int64 {
+    1500
+}
+
+fn broadcast() -> int64 {
+    281474976710655
+}
+
+fn type_ipv4() -> int64 {
+    2048
+}
+
+fn type_arp() -> int64 {
+    2054
+}
+
+// The address a:b:c:d:e:f.
+fn mac(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64) -> int64 {
+    ((((a * 256 + b) * 256 + c) * 256 + d) * 256 + e) * 256 + f
+}
+
+// True for a group (multicast or broadcast) address: the low bit of the first byte is set.
+fn is_group(m: int64) -> boolean {
+    (m / 1099511627776) % 2 == 1
+}
+
+// A frame from dst to src carrying payload, padded to min_frame/0.
+fn encode(dst: int64, src: int64, ethertype: int64, payload: string) -> string {
+    sequence proc[mem(normal)]
+        pad: int64 <- min_frame() - header_size() - length_bytes(payload);
+        parts: List[string, mem(normal)] <- [homa_bytes@be48(dst), homa_bytes@be48(src), homa_bytes@be16(ethertype), payload, homa_bytes@zeros(pad)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+// One received frame in; its header and payload (padding included: the protocol above knows its own
+// length), or (:rejected, :too_short) for fewer than 14 bytes.
+fn decode(frame: string) -> (:frame, { dst: int64, src: int64, ethertype: int64 }, string) | (:rejected, atom) {
+    case length_bytes(frame) < header_size() of {
+        true -> (:rejected, :too_short);
+        false -> (:frame, { dst: homa_bytes@rd48(frame, 0), src: homa_bytes@rd48(frame, 6), ethertype: homa_bytes@rd16(frame, 12) }, homa_bytes@from(frame, 14))
+    }
+}

@@ -1,0 +1,162 @@
+// homa_bytes: big- and little-endian integers in byte strings, shared by the packet modules (homa_eth,
+// homa_arp, homa_ipv4, homa_wire, homa_pcap). Pure: the transport and mem effects stay inside these functions.
+//
+// Packets travel between actors as `string` (Silica §4.1.6, §16.4): a buffer cannot be part of an actor
+// message (Silica §12.1.6), and the carriers and wire builtins work on strings. Every integer here is an
+// int64 holding an unsigned value; a 64-bit field must stay below 2^63.
+
+export u8/1;
+export be16/1;
+export be32/1;
+export be48/1;
+export be64/1;
+export le16/1;
+export le32/1;
+export zeros/1;
+export join/1;
+export join2/2;
+export at/2;
+export rd16/2;
+export rd32/2;
+export rd48/2;
+export rd64/2;
+export slice/3;
+export from/2;
+
+fn byte_list(xs: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+// One string made of the parts, in order.
+fn join(parts: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
+}
+
+fn join2(a: string, b: string) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [a, b]
+    produces
+        pure join(parts)
+    end
+}
+
+fn u8(n: int64) -> string {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [n % 256]
+    produces
+        pure byte_list(xs)
+    end
+}
+
+fn be16(n: int64) -> string {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [(n / 256) % 256, n % 256]
+    produces
+        pure byte_list(xs)
+    end
+}
+
+fn be32(n: int64) -> string {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [(n / 16777216) % 256, (n / 65536) % 256, (n / 256) % 256, n % 256]
+    produces
+        pure byte_list(xs)
+    end
+}
+
+// A 48-bit value (an Ethernet address) as 6 bytes.
+fn be48(n: int64) -> string {
+    join2(be16(n / 4294967296), be32(n % 4294967296))
+}
+
+fn be64(n: int64) -> string {
+    join2(be32(n / 4294967296), be32(n % 4294967296))
+}
+
+fn le16(n: int64) -> string {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [n % 256, (n / 256) % 256]
+    produces
+        pure byte_list(xs)
+    end
+}
+
+fn le32(n: int64) -> string {
+    sequence proc[mem(normal)]
+        xs: List[int64, mem(normal)] <- [n % 256, (n / 256) % 256, (n / 65536) % 256, (n / 16777216) % 256]
+    produces
+        pure byte_list(xs)
+    end
+}
+
+fn zero_list(n: int64) -> List[int64, mem(normal)] {
+    case n <= 0 of {
+        true -> {
+            sequence proc[mem(normal)]
+                none: List[int64, mem(normal)] <- empty[int64, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        false -> {
+            sequence proc[mem(normal)]
+                out: List[int64, mem(normal)] <- prepend[int64, mem(normal)](0, zero_list(n - 1))
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+// n zero bytes ("" when n <= 0).
+fn zeros(n: int64) -> string {
+    byte_list(zero_list(n))
+}
+
+// The byte at i (0..255). An i outside the string is a run-time failure: check lengths first.
+fn at(s: string, i: int64) -> int64 {
+    sequence proc[transport]
+        b: int64 <- byte_at(s, i)
+    produces
+        pure b
+    end
+}
+
+fn rd16(s: string, i: int64) -> int64 {
+    at(s, i) * 256 + at(s, i + 1)
+}
+
+fn rd32(s: string, i: int64) -> int64 {
+    rd16(s, i) * 65536 + rd16(s, i + 2)
+}
+
+fn rd48(s: string, i: int64) -> int64 {
+    rd16(s, i) * 4294967296 + rd32(s, i + 2)
+}
+
+// The 8 bytes at i; the first must be below 128 (see the module comment).
+fn rd64(s: string, i: int64) -> int64 {
+    rd32(s, i) * 4294967296 + rd32(s, i + 4)
+}
+
+// Bytes start..stop-1.
+fn slice(s: string, start: int64, stop: int64) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- byte_slice(s, start, stop)
+    produces
+        pure out
+    end
+}
+
+// The bytes from start to the end.
+fn from(s: string, start: int64) -> string {
+    slice(s, start, length_bytes(s))
+}

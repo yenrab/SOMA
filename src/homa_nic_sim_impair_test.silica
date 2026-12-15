@@ -1,0 +1,221 @@
+// Generated from templates/src/homa_nic_sim_impair_test.silica.in by tools/expand_types.py: edit that file, not this one.
+// Tests nic_sim's impairments and transmit credits. Two scenarios run at once, each on its own switch,
+// each with a sender that sends numbered Homa DATA packets (in IPv4 in Ethernet) to a receiver:
+//
+//   loss:    drop_every 3, delay 5 ms, 9 packets. The sender starts with 8 credits, so it must wait
+//            for a credit to send the ninth. Packets 3, 6 and 9 are lost: the receiver gets the other
+//            six (numbers summing to 27), and the switch counts 9 seen, 6 forwarded, 3 dropped.
+//   reorder: reorder_every 2, 7 packets. The receiver gets them in the order 1 3 2 5 4 7 6; the switch
+//            counts 7 seen, 7 forwarded, none dropped.
+//
+// Each receiver gives a verdict (0 for a pass) to a judge, which ends the test once both have spoken.
+
+use homa_eth;
+use homa_ipv4;
+use homa_wire;
+use homa_bytes;
+use homa_nic;
+use homa_nic_sim;
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println(report);
+        _: boolean <- cast_exit(70)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+// ---- the judge ----
+
+fn judge(msg: (:verdict, atom, int64), st: { heard: int64, worst: int64 }) -> (:no_reply, { heard: int64, worst: int64 }) {
+    case msg of {
+        (:verdict, scenario: atom, code: int64) -> {
+            worst: int64 <- case code > st.worst of { true -> code; false -> st.worst };
+            sequence proc[concurrency]
+                _: atom <- case code == 0 of {
+                    true -> :ok;
+                    false -> {
+                        sequence proc[device_io]
+                            _: atom <- print("FAIL scenario ");
+                            _: atom <- print(atom_name(scenario));
+                            _: atom <- print(" code ");
+                            _: atom <- print_int64(code);
+                            _: atom <- println("")
+                        produces
+                            pure :ok
+                        end
+                    }
+                };
+                _: boolean <- case st.heard + 1 == 2 of {
+                    true -> cast_exit(worst);
+                    false -> false
+                }
+            produces
+                pure (:no_reply, { heard: st.heard + 1, worst: worst })
+            end
+        }
+    }
+}
+
+// ---- hosts ----
+
+fn verdict(code: int64, st: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }) -> (:no_reply, { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }) {
+    sequence proc[concurrency]
+        _: boolean <- cast(st.judge, (:verdict, st.scenario, code) impl ActorMessage {})
+    produces
+        pure (:no_reply, st)
+    end
+}
+
+fn with_send(st: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }, credits: int64, next: int64) -> { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } } {
+    { scenario: st.scenario, role: st.role, sim: st.sim, judge: st.judge, mac: st.mac, peer_mac: st.peer_mac, credits: credits, next: next, total: st.total, order: st.order, want_order: st.want_order, want_sum: st.want_sum, want_stats: st.want_stats }
+}
+
+fn with_order(st: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }, order: string) -> { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } } {
+    { scenario: st.scenario, role: st.role, sim: st.sim, judge: st.judge, mac: st.mac, peer_mac: st.peer_mac, credits: st.credits, next: st.next, total: st.total, order: order, want_order: st.want_order, want_sum: st.want_sum, want_stats: st.want_stats }
+}
+
+// Packet number k, its number the one byte of the Homa message.
+fn packet(st: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }, k: int64) -> string {
+    homa: string <- homa_wire@encode_data({ sport: 40000, dport: 99, sender_id: 2 }, { msg_length: 1, incoming: 1, ack_client_id: 0, ack_server_port: 0, cutoff_version: 0, retransmit: false, offset: k }, homa_bytes@u8(k));
+    ip: string <- homa_ipv4@encode({ tos: 0, ident: k, ttl: 64, protocol: homa_ipv4@proto_homa(), src: homa_ipv4@addr(10, 0, 0, 1), dst: homa_ipv4@addr(10, 0, 0, 2) }, homa);
+    homa_eth@encode(st.peer_mac, st.mac, homa_eth@type_ipv4(), ip)
+}
+
+// Sends while there are credits and packets left.
+fn pump(st: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }) -> { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } } {
+    case st.credits > 0 and st.next <= st.total of {
+        false -> st;
+        true -> {
+            sequence proc[concurrency]
+                _: boolean <- homa_nic@transmit(st.sim, packet(st, st.next), self())
+            produces
+                pure pump(with_send(st, st.credits - 1, st.next + 1))
+            end
+        }
+    }
+}
+
+// The packet number a frame carries, or -1.
+fn number_of(frame: string) -> int64 {
+    case homa_eth@decode(frame) of {
+        (:frame, _h: { dst: int64, src: int64, ethertype: int64 }, payload: string) -> case homa_ipv4@decode(payload) of {
+            (:packet, _ih: { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, homa: string) -> case homa_wire@decode(homa) of {
+                (:data, _c: { sport: int64, dport: int64, sender_id: int64 }, _d: { msg_length: int64, incoming: int64, ack_client_id: int64, ack_server_port: int64, cutoff_version: int64, retransmit: boolean, offset: int64 }, body: string) -> homa_bytes@at(body, 0);
+                _: atom -> 0 - 1
+            };
+            (:rejected, _why: atom) -> 0 - 1
+        };
+        (:rejected, _why: atom) -> 0 - 1
+    }
+}
+
+fn byte_sum(s: string, i: int64) -> int64 {
+    case i >= length_bytes(s) of {
+        true -> 0;
+        false -> homa_bytes@at(s, i) + byte_sum(s, i + 1)
+    }
+}
+
+fn received(frame: string, st0: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }) -> (:no_reply, { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }) {
+    k: int64 <- number_of(frame);
+    st: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } } <- with_order(st0, homa_bytes@join2(st0.order, homa_bytes@u8(k)));
+    case k < 0 of {
+        true -> verdict(31, st);
+        false -> case length_bytes(st.order) == length_bytes(st.want_order) of {
+            false -> (:no_reply, st);
+            true -> case byte_sum(st.order, 0) == st.want_sum and (st.scenario == :loss or st.order == st.want_order) of {
+                false -> verdict(32, st);
+                true -> {
+                    sequence proc[concurrency]
+                        _: boolean <- cast(st.sim, (:stats, self()) impl ActorMessage {})
+                    produces
+                        pure (:no_reply, st)
+                    end
+                }
+            }
+        }
+    }
+}
+
+fn host(msg: (:link_up, int64, int64) | (:tx_credit, int64) | (:rx, string) | (:link_down, atom) | (:sim_stats, int64, int64, int64) | (:dumped, int64) | :timeout, st: { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }) -> (:no_reply, { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }) {
+    case msg of {
+        (:link_up, _m: int64, _mtu: int64) -> case st.role of {
+            :sender -> {
+                sequence proc[concurrency]
+                    _: timer_ref <- send_after(3000, self(), :timeout impl ActorMessage {})
+                produces
+                    pure (:no_reply, st)
+                end
+            };
+            _: atom -> (:no_reply, st)
+        };
+        (:tx_credit, n: int64) -> case st.role of {
+            :sender -> (:no_reply, pump(with_send(st, st.credits + n, st.next)));
+            _: atom -> (:no_reply, st)
+        };
+        (:rx, frame: string) -> received(frame, st);
+        (:link_down, _why: atom) -> verdict(40, st);
+        (:sim_stats, seen: int64, forwarded: int64, dropped: int64) -> case seen == st.want_stats.seen and forwarded == st.want_stats.forwarded and dropped == st.want_stats.dropped of {
+            true -> verdict(0, st);
+            false -> verdict(50, st)
+        };
+        (:dumped, _size: int64) -> (:no_reply, st);
+        :timeout -> case st.next <= st.total of {
+            true -> verdict(98, st);
+            false -> (:no_reply, st)
+        }
+    }
+}
+
+fn host_state(scenario: atom, role: atom, sim: actor_ref, judge_ref: actor_ref, total: int64, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 }) -> { scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } } {
+    m: int64 <- case role of { :sender -> homa_eth@mac(2, 0, 0, 0, 0, 1); _: atom -> homa_eth@mac(2, 0, 0, 0, 0, 2) };
+    peer: int64 <- case role of { :sender -> homa_eth@mac(2, 0, 0, 0, 0, 2); _: atom -> homa_eth@mac(2, 0, 0, 0, 0, 1) };
+    { scenario: scenario, role: role, sim: sim, judge: judge_ref, mac: m, peer_mac: peer, credits: 0, next: 1, total: total, order: "", want_order: want_order, want_sum: want_sum, want_stats: want_stats }
+}
+
+fn order_of(xs: List[int64, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- bytes_of(xs)
+    produces
+        pure out
+    end
+}
+
+// Starts one scenario: a switch with the impairments, a receiver and a sender.
+fn scenario(name: atom, judge_ref: actor_ref, impair: (int64, int64, int64), total: int64, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 }) -> atom {
+    (drop_every: int64, delay_ms: int64, reorder_every: int64) <- impair;
+    sequence proc[concurrency]
+        sim: actor_ref <- spawn(homa_nic_sim@initial(8), homa_nic_sim@switch, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        receiver: actor_ref <- spawn(host_state(name, :receiver, sim, judge_ref, total, want_order, want_sum, want_stats), host, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        sender: actor_ref <- spawn(host_state(name, :sender, sim, judge_ref, total, want_order, want_sum, want_stats), host, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(sim, (:impair, drop_every, delay_ms, reorder_every) impl ActorMessage {});
+        _: boolean <- homa_nic@attach(sim, receiver, homa_eth@mac(2, 0, 0, 0, 0, 2));
+        _: boolean <- homa_nic@attach(sim, sender, homa_eth@mac(2, 0, 0, 0, 0, 1))
+    produces
+        pure :ok
+    end
+}
+
+fn main() -> atom {
+    sequence proc[mem(normal), concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        judge_ref: actor_ref <- spawn({ heard: 0, worst: 0 }, judge, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        loss_order: List[int64, mem(normal)] <- [1, 2, 4, 5, 7, 8];
+        reorder_order: List[int64, mem(normal)] <- [1, 3, 2, 5, 4, 7, 6];
+        _: atom <- scenario(:loss, judge_ref, (3, 5, 0), 9, order_of(loss_order), 27, { seen: 9, forwarded: 6, dropped: 3 });
+        _: atom <- scenario(:reorder, judge_ref, (0, 0, 2), 7, order_of(reorder_order), 28, { seen: 7, forwarded: 7, dropped: 0 });
+        code: int64 <- wait_for_exit()
+    produces
+        pure case code == 0 of {
+            true -> :ok;
+            false -> :fail
+        }
+    end
+}

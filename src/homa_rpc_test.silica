@@ -1,0 +1,206 @@
+// Generated from templates/src/homa_rpc_test.silica.in by tools/expand_types.py: edit that file, not this one.
+// End-to-end Homa RPCs between two homa_node hosts on the simulated switch. A client application makes
+// three calls at once to an echo server: 100 bytes (one packet), 30000 bytes (needs grants) and 200000
+// bytes (many grants, competing with the others under SRPT), and checks every response byte. It runs in
+// two scenarios at once, each on its own switch:
+//
+//   clean:  no impairments
+//   lossy:  every 7th frame lost and every 5th reordered: the RPCs finish through RESEND
+//
+// Each client gives a verdict (0 for a pass) to a judge, which ends the test once both have spoken.
+
+use homa_eth;
+use homa_ipv4;
+use homa_bytes;
+use homa_nic;
+use homa_node;
+use homa_api;
+use homa_nic_sim;
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[device_io, concurrency]
+        _: atom <- println(report);
+        _: boolean <- cast_exit(70)
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn judge(msg: (:verdict, atom, int64), st: { heard: int64, worst: int64 }) -> (:no_reply, { heard: int64, worst: int64 }) {
+    case msg of {
+        (:verdict, scenario: atom, code: int64) -> {
+            worst: int64 <- case code > st.worst of { true -> code; false -> st.worst };
+            sequence proc[concurrency]
+                _: atom <- case code == 0 of {
+                    true -> :ok;
+                    false -> {
+                        sequence proc[device_io]
+                            _: atom <- print("FAIL scenario ");
+                            _: atom <- print(atom_name(scenario));
+                            _: atom <- print(" code ");
+                            _: atom <- print_int64(code);
+                            _: atom <- println("")
+                        produces
+                            pure :ok
+                        end
+                    }
+                };
+                _: boolean <- case st.heard + 1 == 2 of {
+                    true -> cast_exit(worst);
+                    false -> false
+                }
+            produces
+                pure (:no_reply, { heard: st.heard + 1, worst: worst })
+            end
+        }
+    }
+}
+
+// ---- message bodies ----
+
+fn copies(s: string, n: int64) -> List[string, mem(normal)] {
+    case n <= 0 of {
+        true -> {
+            sequence proc[mem(normal)]
+                none: List[string, mem(normal)] <- empty[string, mem(normal)]()
+            produces
+                pure none
+            end
+        };
+        false -> {
+            sequence proc[mem(normal)]
+                out: List[string, mem(normal)] <- prepend[string, mem(normal)](s, copies(s, n - 1))
+            produces
+                pure out
+            end
+        }
+    }
+}
+
+fn size_of_tag(tag: int64) -> int64 {
+    case tag of {
+        1 -> 100;
+        2 -> 30000;
+        _: int64 -> 200000
+    }
+}
+
+// The request body of the call with tag: the tag's byte, then a pattern, size_of_tag(tag) bytes in all.
+fn body_for(tag: int64) -> string {
+    pattern: string <- "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-_abcdefghijklmnopqrstuvwxyz012345678";
+    n: int64 <- size_of_tag(tag);
+    homa_bytes@slice(homa_bytes@join2(homa_bytes@u8(tag), homa_bytes@join(copies(pattern, n / 99 + 1))), 0, n)
+}
+
+// ---- applications ----
+
+fn verdict(code: int64, st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+    sequence proc[concurrency]
+        _: boolean <- cast(st.judge, (:verdict, st.scenario, code) impl ActorMessage {})
+    produces
+        pure (:no_reply, st)
+    end
+}
+
+fn with_pending(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }, pending: int64) -> { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean } {
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: pending, done: st.done }
+}
+
+fn finished(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean } {
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: st.pending, done: true }
+}
+
+fn start_calls(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+    server: int64 <- homa_ipv4@addr(10, 0, 0, 2);
+    sequence proc[concurrency]
+        _: timer_ref <- send_after(8000, self(), :timeout impl ActorMessage {});
+        _: boolean <- homa_api@call(st.node, server, 99, 40000, body_for(3), self(), 3);
+        _: boolean <- homa_api@call(st.node, server, 99, 40000, body_for(2), self(), 2);
+        _: boolean <- homa_api@call(st.node, server, 99, 40000, body_for(1), self(), 1)
+    produces
+        pure (:no_reply, with_pending(st, 3))
+    end
+}
+
+fn on_response(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }, tag: int64, body: string) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+    case body == body_for(tag) of {
+        false -> verdict(10 + tag, finished(st));
+        true -> case st.pending - 1 == 0 of {
+            true -> verdict(0, finished(with_pending(st, 0)));
+            false -> (:no_reply, with_pending(st, st.pending - 1))
+        }
+    }
+}
+
+fn app(msg: (:homa_response, int64, string) | (:homa_failed, int64, atom) | (:homa_request, int64, int64, int64, string) | (:go, int64) | :timeout, st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+    case msg of {
+        (:go, _n: int64) -> start_calls(st);
+        (:homa_response, tag: int64, body: string) -> on_response(st, tag, body);
+        (:homa_failed, tag: int64, _why: atom) -> verdict(20 + tag, finished(st));
+        (:homa_request, peer: int64, peer_port: int64, id: int64, body: string) -> {
+            sequence
+                _: boolean <- homa_api@reply(st.node, peer, peer_port, id, body)
+            produces
+                pure (:no_reply, st)
+            end
+        };
+        :timeout -> case st.done of {
+            true -> (:no_reply, st);
+            false -> verdict(99, finished(st))
+        }
+    }
+}
+
+// ---- one scenario ----
+
+fn spawn_node(sim: actor_ref, m: int64, ip: int64) -> actor_ref {
+    sequence proc[concurrency]
+        n: actor_ref <- spawn(homa_node@initial(homa_node@default_config(), sim, m, ip), homa_node@node, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- homa_nic@attach(sim, n, m)
+    produces
+        pure n
+    end
+}
+
+fn spawn_app(role: atom, scenario: atom, node: actor_ref, judge_ref: actor_ref) -> actor_ref {
+    sequence proc[concurrency]
+        a: actor_ref <- spawn({ role: role, scenario: scenario, node: node, judge: judge_ref, pending: 0, done: false }, app, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+    produces
+        pure a
+    end
+}
+
+fn scenario(name: atom, judge_ref: actor_ref, drop_every: int64, reorder_every: int64) -> atom {
+    sequence proc[concurrency]
+        sim: actor_ref <- spawn(homa_nic_sim@initial(16), homa_nic_sim@switch, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: boolean <- cast(sim, (:impair, drop_every, 0, reorder_every) impl ActorMessage {});
+        client_node: actor_ref <- spawn_node(sim, homa_eth@mac(2, 0, 0, 0, 0, 1), homa_ipv4@addr(10, 0, 0, 1));
+        server_node: actor_ref <- spawn_node(sim, homa_eth@mac(2, 0, 0, 0, 0, 2), homa_ipv4@addr(10, 0, 0, 2));
+        server: actor_ref <- spawn_app(:server, name, server_node, judge_ref);
+        _: boolean <- homa_api@bind(server_node, 99, server);
+        client: actor_ref <- spawn_app(:client, name, client_node, judge_ref);
+        _: boolean <- cast(client, (:go, 0) impl ActorMessage {})
+    produces
+        pure :ok
+    end
+}
+
+fn main() -> atom {
+    sequence proc[concurrency, device_io]
+        rep: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(rep);
+        judge_ref: actor_ref <- spawn({ heard: 0, worst: 0 }, judge, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- scenario(:clean, judge_ref, 0, 0);
+        _: atom <- scenario(:lossy, judge_ref, 7, 5);
+        code: int64 <- wait_for_exit()
+    produces
+        pure case code == 0 of {
+            true -> :ok;
+            false -> :fail
+        }
+    end
+}

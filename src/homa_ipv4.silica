@@ -1,0 +1,107 @@
+// homa_ipv4: IPv4 headers (RFC 791) without options, with the header checksum. Pure. Homa packets travel as
+// the payload of protocol 146 (proto_homa/0).
+//
+//    0 u8  version 4, header length 5 words (0x45)    1 u8 type of service (DSCP and ECN)
+//    2 u16 total length                                4 u16 identification
+//    6 u16 flags and fragment offset (Don't Fragment set; Homa never fragments)
+//    8 u8  time to live      9 u8 protocol      10 u16 header checksum
+//   12 u32 source address   16 u32 destination address                        (20 bytes)
+//
+// An address is an int64 holding the 32-bit value in host order: 10.0.0.1 is 167772161 (addr/4).
+
+use homa_bytes;
+
+export header_size/0;
+export proto_homa/0;
+export addr/4;
+export tos_for_priority/1;
+export checksum/3;
+export encode/2;
+export decode/1;
+
+fn header_size() -> int64 {
+    20
+}
+
+fn proto_homa() -> int64 {
+    146
+}
+
+// The address a.b.c.d.
+fn addr(a: int64, b: int64, c: int64, d: int64) -> int64 {
+    ((a * 256 + b) * 256 + c) * 256 + d
+}
+
+// The type of service byte for a Homa priority 0..7: the priority in the three precedence bits, so
+// that switches which map IP precedence to queues give each priority its own queue.
+fn tos_for_priority(p: int64) -> int64 {
+    (p % 8) * 32
+}
+
+fn sum_words(s: string, i: int64, stop: int64, acc: int64) -> int64 {
+    case i >= stop of {
+        true -> acc;
+        false -> case i + 1 >= stop of {
+            true -> acc + homa_bytes@at(s, i) * 256;
+            false -> sum_words(s, i + 2, stop, acc + homa_bytes@rd16(s, i))
+        }
+    }
+}
+
+fn fold(x: int64) -> int64 {
+    case x > 65535 of {
+        true -> fold(x / 65536 + x % 65536);
+        false -> x
+    }
+}
+
+// The Internet checksum (RFC 1071) of bytes start..stop-1: the ones' complement of the ones'
+// complement sum of the 16-bit words. Over a header that holds its checksum, the result is 0.
+fn checksum(s: string, start: int64, stop: int64) -> int64 {
+    65535 - fold(sum_words(s, start, stop, 0))
+}
+
+fn header_with(h: { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, total: int64, sum: int64) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [homa_bytes@u8(69), homa_bytes@u8(h.tos), homa_bytes@be16(total), homa_bytes@be16(h.ident), homa_bytes@be16(16384), homa_bytes@u8(h.ttl), homa_bytes@u8(h.protocol), homa_bytes@be16(sum), homa_bytes@be32(h.src), homa_bytes@be32(h.dst)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+// One IPv4 packet carrying payload. The caller keeps the payload within homa_eth@max_payload/0 - 20 bytes.
+fn encode(h: { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, payload: string) -> string {
+    total: int64 <- header_size() + length_bytes(payload);
+    blank: string <- header_with(h, total, 0);
+    homa_bytes@join2(header_with(h, total, checksum(blank, 0, header_size())), payload)
+}
+
+// One IPv4 packet in (an Ethernet payload, padding allowed); its header and the payload cut to the
+// total length. Options are skipped. Rejects :too_short, :not_ipv4, :bad_header_length, :bad_length,
+// :bad_checksum and :fragmented.
+fn decode(s: string) -> (:packet, { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, string) | (:rejected, atom) {
+    n: int64 <- length_bytes(s);
+    case n < header_size() of {
+        true -> (:rejected, :too_short);
+        false -> case homa_bytes@at(s, 0) / 16 == 4 of {
+            false -> (:rejected, :not_ipv4);
+            true -> decode_header(s, n, (homa_bytes@at(s, 0) % 16) * 4, homa_bytes@rd16(s, 2))
+        }
+    }
+}
+
+fn decode_header(s: string, n: int64, ihl: int64, total: int64) -> (:packet, { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, string) | (:rejected, atom) {
+    case ihl < header_size() or ihl > n of {
+        true -> (:rejected, :bad_header_length);
+        false -> case total < ihl or total > n of {
+            true -> (:rejected, :bad_length);
+            false -> case checksum(s, 0, ihl) == 0 of {
+                false -> (:rejected, :bad_checksum);
+                true -> case homa_bytes@rd16(s, 6) % 16384 == 0 of {
+                    false -> (:rejected, :fragmented);
+                    true -> (:packet, { tos: homa_bytes@at(s, 1), ident: homa_bytes@rd16(s, 4), ttl: homa_bytes@at(s, 8), protocol: homa_bytes@at(s, 9), src: homa_bytes@rd32(s, 12), dst: homa_bytes@rd32(s, 16) }, homa_bytes@slice(s, ihl, total))
+                }
+            }
+        }
+    }
+}

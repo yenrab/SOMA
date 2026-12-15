@@ -1,0 +1,106 @@
+// homa_arp: the Address Resolution Protocol for IPv4 over Ethernet (RFC 826), and a small cache of what it
+// learns. Pure: the packets are Ethernet payloads (EtherType homa_eth@type_arp/0), the cache is a value.
+//
+//    0 u16 htype 1 (Ethernet)    2 u16 ptype 0x0800 (IPv4)    4 u8 hlen 6    5 u8 plen 4
+//    6 u16 oper 1 request, 2 reply
+//    8 6 bytes sender hardware address   14 u32 sender IPv4 address
+//   18 6 bytes target hardware address   24 u32 target IPv4 address              (28 bytes)
+//
+// IPv4 addresses are int64 in host order (homa_ipv4@addr/4); Ethernet addresses as in homa_eth.
+
+use homa_bytes;
+
+export size/0;
+export encode_request/3;
+export encode_reply/4;
+export decode/1;
+export empty_cache/0;
+export lookup/2;
+export learn/3;
+
+fn size() -> int64 {
+    28
+}
+
+fn packet(oper: int64, sha: int64, spa: int64, tha: int64, tpa: int64) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [homa_bytes@be16(1), homa_bytes@be16(2048), homa_bytes@u8(6), homa_bytes@u8(4), homa_bytes@be16(oper), homa_bytes@be48(sha), homa_bytes@be32(spa), homa_bytes@be48(tha), homa_bytes@be32(tpa)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+// "Who has tpa? Tell spa (at sha)." Sent to homa_eth@broadcast/0.
+fn encode_request(sha: int64, spa: int64, tpa: int64) -> string {
+    packet(1, sha, spa, 0, tpa)
+}
+
+// "spa is at sha", sent back to the requester (tha, tpa).
+fn encode_reply(sha: int64, spa: int64, tha: int64, tpa: int64) -> string {
+    packet(2, sha, spa, tha, tpa)
+}
+
+// One ARP packet in (an Ethernet payload, padding allowed). Rejects :too_short, and :not_ipv4_ethernet
+// for any other hardware or protocol type, and :bad_oper.
+fn decode(s: string) -> (:request, { sha: int64, spa: int64, tha: int64, tpa: int64 }) | (:reply, { sha: int64, spa: int64, tha: int64, tpa: int64 }) | (:rejected, atom) {
+    case length_bytes(s) < size() of {
+        true -> (:rejected, :too_short);
+        false -> case homa_bytes@rd16(s, 0) == 1 and homa_bytes@rd16(s, 2) == 2048 and homa_bytes@at(s, 4) == 6 and homa_bytes@at(s, 5) == 4 of {
+            false -> (:rejected, :not_ipv4_ethernet);
+            true -> {
+                fields: { sha: int64, spa: int64, tha: int64, tpa: int64 } <- { sha: homa_bytes@rd48(s, 8), spa: homa_bytes@rd32(s, 14), tha: homa_bytes@rd48(s, 18), tpa: homa_bytes@rd32(s, 24) };
+                case homa_bytes@rd16(s, 6) of {
+                    1 -> (:request, fields);
+                    2 -> (:reply, fields);
+                    _: int64 -> (:rejected, :bad_oper)
+                }
+            }
+        }
+    }
+}
+
+// ---- the cache ----------------------------------------------------------------------------------
+
+fn empty_cache() -> List[{ ip: int64, mac: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ ip: int64, mac: int64 }, mem(normal)] <- empty[{ ip: int64, mac: int64 }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
+// The Ethernet address known for ip.
+fn lookup(cache: List[{ ip: int64, mac: int64 }, mem(normal)], ip: int64) -> (:found, int64) | :missing {
+    case cache of {
+        []: List[{ ip: int64, mac: int64 }, mem(normal)] -> :missing;
+        [e: { ip: int64, mac: int64 }, rest: List[{ ip: int64, mac: int64 }, mem(normal)]] -> case e.ip == ip of {
+            true -> (:found, e.mac);
+            false -> lookup(rest, ip)
+        }
+    }
+}
+
+fn without(cache: List[{ ip: int64, mac: int64 }, mem(normal)], ip: int64) -> List[{ ip: int64, mac: int64 }, mem(normal)] {
+    case cache of {
+        []: List[{ ip: int64, mac: int64 }, mem(normal)] -> cache;
+        [e: { ip: int64, mac: int64 }, rest: List[{ ip: int64, mac: int64 }, mem(normal)]] -> case e.ip == ip of {
+            true -> without(rest, ip);
+            false -> {
+                sequence proc[mem(normal)]
+                    out: List[{ ip: int64, mac: int64 }, mem(normal)] <- prepend[{ ip: int64, mac: int64 }, mem(normal)](e, without(rest, ip))
+                produces
+                    pure out
+                end
+            }
+        }
+    }
+}
+
+// The cache with ip at mac, replacing what it held for ip.
+fn learn(cache: List[{ ip: int64, mac: int64 }, mem(normal)], ip: int64, mac: int64) -> List[{ ip: int64, mac: int64 }, mem(normal)] {
+    sequence proc[mem(normal)]
+        out: List[{ ip: int64, mac: int64 }, mem(normal)] <- prepend[{ ip: int64, mac: int64 }, mem(normal)]({ ip: ip, mac: mac }, without(cache, ip))
+    produces
+        pure out
+    end
+}

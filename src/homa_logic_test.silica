@@ -1,0 +1,163 @@
+// Tests for the pure protocol logic: reassembly (homa_incoming), what to send next (homa_outgoing) and
+// the grant scheduler (homa_grant).
+
+use homa_incoming;
+use homa_outgoing;
+use homa_grant;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+// ---- homa_incoming ----
+
+fn added(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }, offset: int64, data: string) -> { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } {
+    (_fresh: boolean, out: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) <- homa_incoming@add(m, offset, data);
+    out
+}
+
+fn is_new(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }, offset: int64, data: string) -> boolean {
+    (fresh_bytes: boolean, _out: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) <- homa_incoming@add(m, offset, data);
+    fresh_bytes
+}
+
+fn gap_is(g: (:gap, int64, int64) | :none, s: int64, e: int64) -> boolean {
+    case g of {
+        (:gap, a: int64, b: int64) -> a == s and b == e;
+        :none -> false
+    }
+}
+
+fn no_gap(g: (:gap, int64, int64) | :none) -> boolean {
+    case g of {
+        (:gap, _a: int64, _b: int64) -> false;
+        :none -> true
+    }
+}
+
+// "hello world" (11 bytes) in three segments, out of order, with a duplicate.
+fn reassembly() -> boolean {
+    m0: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } <- homa_incoming@fresh(11, 11);
+    m1: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } <- added(m0, 8, "rld");
+    m2: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } <- added(m1, 0, "hell");
+    gap_ok: boolean <- gap_is(homa_incoming@gap(m2), 4, 8) and homa_incoming@received(m2) == 7 and not homa_incoming@complete(m2);
+    dup_ok: boolean <- not is_new(m2, 8, "rld") and is_new(m2, 4, "o wo");
+    m3: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } <- added(m2, 4, "o wo");
+    gap_ok and dup_ok and homa_incoming@complete(m3) and homa_incoming@assemble(m3) == "hello world" and no_gap(homa_incoming@gap(m3))
+}
+
+// The gap stops at what is granted: bytes not granted yet are not missing.
+fn gap_within_grant() -> boolean {
+    m0: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } <- homa_incoming@fresh(100, 10);
+    m1: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } <- added(m0, 0, "0123456789");
+    m2: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } <- homa_incoming@with_grant(m1, 30, 5);
+    no_gap(homa_incoming@gap(m1)) and gap_is(homa_incoming@gap(m2), 10, 30) and m2.prio == 5
+}
+
+// ---- homa_outgoing ----
+
+fn chunk_is(c: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle, offset: int64, stop: int64, retransmit: boolean) -> boolean {
+    case c of {
+        (:chunk, r: { offset: int64, stop: int64, retransmit: boolean }, _m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> r.offset == offset and r.stop == stop and r.retransmit == retransmit;
+        :idle -> false
+    }
+}
+
+fn after(c: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle, fallback: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } {
+    case c of {
+        (:chunk, _r: { offset: int64, stop: int64, retransmit: boolean }, m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> m;
+        :idle -> fallback
+    }
+}
+
+fn is_idle(c: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle) -> boolean {
+    case c of {
+        (:chunk, _r: { offset: int64, stop: int64, retransmit: boolean }, _m: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) -> false;
+        :idle -> true
+    }
+}
+
+// 25 bytes, 10 unscheduled, segments of 4: 0-4, 4-8, 8-10, then idle until a grant.
+fn sending() -> boolean {
+    m0: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- homa_outgoing@fresh("abcdefghijklmnopqrstuvwxy", 10);
+    c1: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle <- homa_outgoing@next_chunk(m0, 4);
+    m1: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- after(c1, m0);
+    c2: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle <- homa_outgoing@next_chunk(m1, 4);
+    m2: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- after(c2, m1);
+    c3: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle <- homa_outgoing@next_chunk(m2, 4);
+    m3: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- after(c3, m2);
+    m4: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- homa_outgoing@grant(m3, 100, 4);
+    chunk_is(c1, 0, 4, false) and chunk_is(c2, 4, 8, false) and chunk_is(c3, 8, 10, false) and is_idle(homa_outgoing@next_chunk(m3, 4)) and not homa_outgoing@has_work(m3) and m4.granted == 25 and m4.prio == 4 and chunk_is(homa_outgoing@next_chunk(m4, 4), 10, 14, false) and homa_outgoing@payload(m4, 10, 14) == "klmn"
+}
+
+// A RESEND of bytes 2-6 comes back before new bytes, cut to the segment size, flagged as retransmitted.
+fn resending() -> boolean {
+    m0: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- homa_outgoing@fresh("abcdefghijklmnopqrstuvwxy", 8);
+    m1: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- after(homa_outgoing@next_chunk(m0, 8), m0);
+    m2: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- homa_outgoing@resend(m1, 2, 4);
+    c1: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle <- homa_outgoing@next_chunk(m2, 3);
+    m3: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- after(c1, m2);
+    c2: (:chunk, { offset: int64, stop: int64, retransmit: boolean }, { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }) | :idle <- homa_outgoing@next_chunk(m3, 3);
+    m4: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] } <- after(c2, m3);
+    chunk_is(c1, 2, 5, true) and chunk_is(c2, 5, 6, true) and homa_outgoing@has_work(m2) and not homa_outgoing@has_work(m4) and not homa_outgoing@fully_sent(m4)
+}
+
+// ---- homa_grant ----
+
+fn first_grant(gs: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)], key: int64, offset: int64, priority: int64) -> boolean {
+    case gs of {
+        []: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] -> false;
+        [g: { key: int64, offset: int64, priority: int64 }, _rest: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)]] -> g.key == key and g.offset == offset and g.priority == priority
+    }
+}
+
+fn second_grant(gs: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)], key: int64, offset: int64, priority: int64) -> boolean {
+    case gs of {
+        []: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] -> false;
+        [_g: { key: int64, offset: int64, priority: int64 }, rest: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)]] -> first_grant(rest, key, offset, priority)
+    }
+}
+
+// Three messages need grants; overcommit 2. The one with fewest bytes left (key 3) comes first, at the
+// highest scheduled priority; key 1 second; key 2 (most left) waits.
+fn srpt() -> boolean {
+    sequence proc[mem(normal)]
+        cands: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] <- [{ key: 1, length: 50000, received: 10000, granted: 10000 }, { key: 2, length: 90000, received: 10000, granted: 10000 }, { key: 3, length: 20000, received: 10000, granted: 10000 }];
+        gs: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] <- homa_grant@plan(cands, 10000, 2, 5)
+    produces
+        pure length[{ key: int64, offset: int64, priority: int64 }, mem(normal)](gs) == 2 and first_grant(gs, 3, 20000, 5) and second_grant(gs, 1, 20000, 4)
+    end
+}
+
+// No grant when the message already has rtt_bytes outstanding.
+fn no_regrant() -> boolean {
+    sequence proc[mem(normal)]
+        cands: List[{ key: int64, length: int64, received: int64, granted: int64 }, mem(normal)] <- [{ key: 1, length: 50000, received: 10000, granted: 20000 }];
+        gs: List[{ key: int64, offset: int64, priority: int64 }, mem(normal)] <- homa_grant@plan(cands, 10000, 4, 5)
+    produces
+        pure length[{ key: int64, offset: int64, priority: int64 }, mem(normal)](gs) == 0
+    end
+}
+
+fn main() -> atom {
+    i1: boolean <- check("reassembly out of order with duplicate", reassembly());
+    i2: boolean <- check("gap limited to the grant", gap_within_grant());
+    o1: boolean <- check("unscheduled then granted sending", sending());
+    o2: boolean <- check("resend before new data", resending());
+    g1: boolean <- check("srpt with overcommit", srpt());
+    g2: boolean <- check("no grant past rtt_bytes outstanding", no_regrant());
+    case i1 and i2 and o1 and o2 and g1 and g2 of {
+        true -> :ok;
+        false -> :fail
+    }
+}

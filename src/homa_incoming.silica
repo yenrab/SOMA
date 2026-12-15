@@ -1,0 +1,195 @@
+// homa_incoming: an incoming Homa message being reassembled. Pure.
+//
+// DATA packets arrive in any order, may be lost and may arrive twice. The message keeps the byte ranges
+// it has received (sorted, merged) and the segments themselves (sorted by offset). It also keeps how far
+// the sender may send without another grant (granted) and the priority of the last grant (prio).
+//
+// The value is { length, granted, prio, ranges, segs }; length -1 means no message has started (none/0).
+
+use homa_bytes;
+
+export none/0;
+export fresh/2;
+export is_none/1;
+export received/1;
+export complete/1;
+export add/3;
+export gap/1;
+export assemble/1;
+export with_grant/3;
+
+fn none() -> { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } {
+    fresh(0 - 1, 0)
+}
+
+// A message of length bytes of which the sender may send granted before any grant.
+fn fresh(length: int64, granted: int64) -> { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } {
+    sequence proc[mem(normal)]
+        no_ranges: List[{ start: int64, stop: int64 }, mem(normal)] <- empty[{ start: int64, stop: int64 }, mem(normal)]();
+        no_segs: List[{ offset: int64, data: string }, mem(normal)] <- empty[{ offset: int64, data: string }, mem(normal)]()
+    produces
+        pure { length: length, granted: granted, prio: 0, ranges: no_ranges, segs: no_segs }
+    end
+}
+
+fn is_none(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) -> boolean {
+    m.length < 0
+}
+
+fn sum_ranges(rs: List[{ start: int64, stop: int64 }, mem(normal)]) -> int64 {
+    case rs of {
+        []: List[{ start: int64, stop: int64 }, mem(normal)] -> 0;
+        [r: { start: int64, stop: int64 }, rest: List[{ start: int64, stop: int64 }, mem(normal)]] -> r.stop - r.start + sum_ranges(rest)
+    }
+}
+
+// The number of distinct bytes received.
+fn received(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) -> int64 {
+    sum_ranges(m.ranges)
+}
+
+fn complete(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) -> boolean {
+    m.length >= 0 and received(m) == m.length
+}
+
+fn covered(rs: List[{ start: int64, stop: int64 }, mem(normal)], s: int64, e: int64) -> boolean {
+    case rs of {
+        []: List[{ start: int64, stop: int64 }, mem(normal)] -> false;
+        [r: { start: int64, stop: int64 }, rest: List[{ start: int64, stop: int64 }, mem(normal)]] -> (r.start <= s and e <= r.stop) or covered(rest, s, e)
+    }
+}
+
+fn max2(a: int64, b: int64) -> int64 {
+    case a > b of { true -> a; false -> b }
+}
+
+fn min2(a: int64, b: int64) -> int64 {
+    case a < b of { true -> a; false -> b }
+}
+
+// The ranges with [s, e) added, kept sorted by start and merged where they touch or overlap.
+fn insert_range(rs: List[{ start: int64, stop: int64 }, mem(normal)], s: int64, e: int64) -> List[{ start: int64, stop: int64 }, mem(normal)] {
+    case rs of {
+        []: List[{ start: int64, stop: int64 }, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                out: List[{ start: int64, stop: int64 }, mem(normal)] <- prepend[{ start: int64, stop: int64 }, mem(normal)]({ start: s, stop: e }, rs)
+            produces
+                pure out
+            end
+        };
+        [r: { start: int64, stop: int64 }, rest: List[{ start: int64, stop: int64 }, mem(normal)]] -> case e < r.start of {
+            true -> {
+                sequence proc[mem(normal)]
+                    out: List[{ start: int64, stop: int64 }, mem(normal)] <- prepend[{ start: int64, stop: int64 }, mem(normal)]({ start: s, stop: e }, rs)
+                produces
+                    pure out
+                end
+            };
+            false -> case s > r.stop of {
+                true -> {
+                    sequence proc[mem(normal)]
+                        out: List[{ start: int64, stop: int64 }, mem(normal)] <- prepend[{ start: int64, stop: int64 }, mem(normal)](r, insert_range(rest, s, e))
+                    produces
+                        pure out
+                    end
+                };
+                false -> insert_range(rest, min2(s, r.start), max2(e, r.stop))
+            }
+        }
+    }
+}
+
+fn insert_seg(segs: List[{ offset: int64, data: string }, mem(normal)], g: { offset: int64, data: string }) -> List[{ offset: int64, data: string }, mem(normal)] {
+    case segs of {
+        []: List[{ offset: int64, data: string }, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                out: List[{ offset: int64, data: string }, mem(normal)] <- prepend[{ offset: int64, data: string }, mem(normal)](g, segs)
+            produces
+                pure out
+            end
+        };
+        [x: { offset: int64, data: string }, rest: List[{ offset: int64, data: string }, mem(normal)]] -> case g.offset <= x.offset of {
+            true -> {
+                sequence proc[mem(normal)]
+                    out: List[{ offset: int64, data: string }, mem(normal)] <- prepend[{ offset: int64, data: string }, mem(normal)](g, segs)
+                produces
+                    pure out
+                end
+            };
+            false -> {
+                sequence proc[mem(normal)]
+                    out: List[{ offset: int64, data: string }, mem(normal)] <- prepend[{ offset: int64, data: string }, mem(normal)](x, insert_seg(rest, g))
+                produces
+                    pure out
+                end
+            }
+        }
+    }
+}
+
+// Adds the segment of the message that starts at offset. Answers (true, message) when it brought new
+// bytes, and (false, message unchanged) for a duplicate, an empty segment or a message that has not
+// started. Bytes past the message's length are ignored.
+fn add(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }, offset: int64, data: string) -> (boolean, { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) {
+    e: int64 <- min2(offset + length_bytes(data), m.length);
+    case m.length < 0 or offset < 0 or e <= offset or covered(m.ranges, offset, e) of {
+        true -> (false, m);
+        false -> (true, { length: m.length, granted: max2(m.granted, e), prio: m.prio, ranges: insert_range(m.ranges, offset, e), segs: insert_seg(m.segs, { offset: offset, data: homa_bytes@slice(data, 0, e - offset) }) })
+    }
+}
+
+fn gap_from(rs: List[{ start: int64, stop: int64 }, mem(normal)], cur: int64, limit: int64) -> (:gap, int64, int64) | :none {
+    case cur >= limit of {
+        true -> :none;
+        false -> case rs of {
+            []: List[{ start: int64, stop: int64 }, mem(normal)] -> (:gap, cur, limit);
+            [r: { start: int64, stop: int64 }, rest: List[{ start: int64, stop: int64 }, mem(normal)]] -> case r.start > cur of {
+                true -> (:gap, cur, min2(r.start, limit));
+                false -> gap_from(rest, max2(cur, r.stop), limit)
+            }
+        }
+    }
+}
+
+// The first range of bytes the sender may already have sent (below granted) that has not arrived.
+fn gap(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) -> (:gap, int64, int64) | :none {
+    case m.length < 0 of {
+        true -> :none;
+        false -> gap_from(m.ranges, 0, min2(m.granted, m.length))
+    }
+}
+
+fn pieces(segs: List[{ offset: int64, data: string }, mem(normal)], cur: int64) -> List[string, mem(normal)] {
+    case segs of {
+        []: List[{ offset: int64, data: string }, mem(normal)] -> {
+            sequence proc[mem(normal)]
+                none_left: List[string, mem(normal)] <- empty[string, mem(normal)]()
+            produces
+                pure none_left
+            end
+        };
+        [g: { offset: int64, data: string }, rest: List[{ offset: int64, data: string }, mem(normal)]] -> {
+            e: int64 <- g.offset + length_bytes(g.data);
+            case e <= cur of {
+                true -> pieces(rest, cur);
+                false -> {
+                    sequence proc[mem(normal)]
+                        out: List[string, mem(normal)] <- prepend[string, mem(normal)](homa_bytes@from(g.data, cur - g.offset), pieces(rest, e))
+                    produces
+                        pure out
+                    end
+                }
+            }
+        }
+    }
+}
+
+// The message's bytes in order. Meaningful once complete/1 is true.
+fn assemble(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) -> string {
+    homa_bytes@join(pieces(m.segs, 0))
+}
+
+// The message after a grant up to offset at prio (a grant never shrinks).
+fn with_grant(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }, offset: int64, prio: int64) -> { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } {
+    { length: m.length, granted: max2(m.granted, offset), prio: prio, ranges: m.ranges, segs: m.segs }
+}

@@ -1,0 +1,74 @@
+// homa_nic: the frame-device contract. Every Ethernet device the Homa stack runs on, simulated (homa_nic_sim) or
+// a real driver on an OS-free machine, is an actor that speaks these cast-only messages. The stack above
+// never knows which device it has. These helpers are the only place the message shapes are written, so
+// a device and its owner cannot disagree about them.
+//
+//   owner to device   (:attach, owner: actor_ref, mac: int64)   bind owner to the device's port with
+//                                                               that Ethernet address
+//   owner to device   (:tx, frame: string, from: actor_ref)      send one Ethernet frame (no FCS);
+//                                                               consumes one transmit credit
+//   device to owner   (:link_up, mac: int64, mtu: int64)         the port is up; mtu is the largest
+//                                                               payload (homa_eth@max_payload/0)
+//   device to owner   (:tx_credit, n: int64)                     the device can take n more :tx
+//   device to owner   (:rx, frame: string)                       one received frame (no FCS)
+//   device to owner   (:link_down, reason: atom)                 the port is down
+//
+// Frames are strings because a buffer cannot be part of an actor message (Silica §12.1.6). Credits bound
+// the frames queued in the device, as a NIC's transmit ring does: an owner sends at most as many :tx as
+// it holds credits. Homa's pacer uses them to keep the device queue short, so that its own priorities
+// decide what is sent next.
+
+export attach/3;
+export transmit/3;
+export link_up/3;
+export tx_credit/2;
+export deliver/2;
+export link_down/2;
+
+fn attach(device: actor_ref, owner: actor_ref, mac: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(device, (:attach, owner, mac) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn transmit(device: actor_ref, frame: string, from: actor_ref) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(device, (:tx, frame, from) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn link_up(owner: actor_ref, mac: int64, mtu: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(owner, (:link_up, mac, mtu) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn tx_credit(owner: actor_ref, n: int64) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(owner, (:tx_credit, n) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn deliver(owner: actor_ref, frame: string) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(owner, (:rx, frame) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}
+
+fn link_down(owner: actor_ref, reason: atom) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- cast(owner, (:link_down, reason) impl ActorMessage {})
+    produces
+        pure sent
+    end
+}

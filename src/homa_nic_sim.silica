@@ -1,0 +1,301 @@
+// homa_nic_sim: a simulated Ethernet switch that speaks the frame-device contract (homa_nic). It lets whole Homa
+// stacks, each an ordinary actor, exchange real Ethernet/IPv4/Homa frames inside one program, with no
+// operating system network and no hardware. It is the test bench for every layer above it.
+//
+// Each owner attaches with its Ethernet address and becomes a port. A frame goes to the port that holds
+// its destination address; a group address, or a unicast address no port holds, goes to every port but
+// the sender's. The sender gets one transmit credit back for each frame it sends, whatever happens to it.
+//
+// Impairments make loss and disorder happen on purpose, deterministically, counting the frames sent to
+// the switch from 1:
+//   drop_every k     frames k, 2k, 3k, ... are lost (0: none)
+//   reorder_every k  frame k (and 2k, ...) is held and delivered just after the frame that follows it
+//   delay_ms d       every delivered frame arrives d milliseconds later (0: at once)
+// A frame larger than 14 + mtu bytes is lost as well.
+//
+// Messages, besides the contract's :attach and :tx (all cast):
+//   (:impair, drop_every, delay_ms, reorder_every)   set the impairments
+//   (:capture, on)                                    start (clearing what was captured) or stop capture:
+//                                                     every frame sent to the switch is recorded, before
+//                                                     any impairment, with the time it arrived
+//   (:dump_pcap, reply_to)                            print the capture as a pcap file in hex (on_dump);
+//                                                     then reply_to gets (:dumped, size_in_bytes)
+//   (:stats, reply_to)                                reply_to gets (:sim_stats, seen, forwarded, dropped)
+//   (:deliver, frame, from)                           internal: a delayed frame arriving
+
+use homa_eth;
+use homa_bytes;
+use homa_nic;
+use homa_pcap;
+
+export initial/1;
+export switch/2;
+
+fn initial(credit: int64) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    sequence proc[mem(normal)]
+        none: List[{ mac: int64, owner: actor_ref }, mem(normal)] <- empty[{ mac: int64, owner: actor_ref }, mem(normal)]()
+    produces
+        pure { ports: none, cfg: { credit: credit, drop_every: 0, delay_ms: 0, reorder_every: 0, capture: false, origin: 0 }, count: { seen: 0, forwarded: 0, dropped: 0 }, hold: { holding: false, frame: "", from: actor_ref_of_word(0) }, pcap: "" }
+    end
+}
+
+fn mtu() -> int64 {
+    homa_eth@max_payload()
+}
+
+// ---- state updates ------------------------------------------------------------------------------
+
+fn with_ports(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, ports: List[{ mac: int64, owner: actor_ref }, mem(normal)]) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    { ports: ports, cfg: st.cfg, count: st.count, hold: st.hold, pcap: st.pcap }
+}
+
+fn with_cfg(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    { ports: st.ports, cfg: cfg, count: st.count, hold: st.hold, pcap: st.pcap }
+}
+
+fn with_count(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, count: { seen: int64, forwarded: int64, dropped: int64 }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    { ports: st.ports, cfg: st.cfg, count: count, hold: st.hold, pcap: st.pcap }
+}
+
+fn with_hold(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, hold: { holding: boolean, frame: string, from: actor_ref }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    { ports: st.ports, cfg: st.cfg, count: st.count, hold: hold, pcap: st.pcap }
+}
+
+fn with_pcap(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, bytes_so_far: string) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    { ports: st.ports, cfg: st.cfg, count: st.count, hold: st.hold, pcap: bytes_so_far }
+}
+
+fn counted(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, seen: int64, forwarded: int64, dropped: int64) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    with_count(st, { seen: st.count.seen + seen, forwarded: st.count.forwarded + forwarded, dropped: st.count.dropped + dropped })
+}
+
+fn no_hold() -> { holding: boolean, frame: string, from: actor_ref } {
+    { holding: false, frame: "", from: actor_ref_of_word(0) }
+}
+
+// ---- forwarding ---------------------------------------------------------------------------------
+
+fn has_port(ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], m: int64) -> boolean {
+    case ports of {
+        []: List[{ mac: int64, owner: actor_ref }, mem(normal)] -> false;
+        [p: { mac: int64, owner: actor_ref }, rest: List[{ mac: int64, owner: actor_ref }, mem(normal)]] -> p.mac == m or has_port(rest, m)
+    }
+}
+
+// Casts the frame to every port whose address is m; answers how many.
+fn to_mac(ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], frame: string, m: int64) -> int64 {
+    case ports of {
+        []: List[{ mac: int64, owner: actor_ref }, mem(normal)] -> 0;
+        [p: { mac: int64, owner: actor_ref }, rest: List[{ mac: int64, owner: actor_ref }, mem(normal)]] -> case p.mac == m of {
+            false -> to_mac(rest, frame, m);
+            true -> {
+                sequence
+                    _: boolean <- homa_nic@deliver(p.owner, frame)
+                produces
+                    pure 1 + to_mac(rest, frame, m)
+                end
+            }
+        }
+    }
+}
+
+// Casts the frame to every port but the sender's; answers how many.
+fn flood(ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], frame: string, from: actor_ref) -> int64 {
+    case ports of {
+        []: List[{ mac: int64, owner: actor_ref }, mem(normal)] -> 0;
+        [p: { mac: int64, owner: actor_ref }, rest: List[{ mac: int64, owner: actor_ref }, mem(normal)]] -> case p.owner == from of {
+            true -> flood(rest, frame, from);
+            false -> {
+                sequence
+                    _: boolean <- homa_nic@deliver(p.owner, frame)
+                produces
+                    pure 1 + flood(rest, frame, from)
+                end
+            }
+        }
+    }
+}
+
+fn fan_out(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, frame: string, from: actor_ref, dst: int64) -> int64 {
+    case not homa_eth@is_group(dst) and has_port(st.ports, dst) of {
+        true -> to_mac(st.ports, frame, dst);
+        false -> flood(st.ports, frame, from)
+    }
+}
+
+// Hands the frame to its ports now.
+fn deliver_now(frame: string, from: actor_ref, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    case homa_eth@decode(frame) of {
+        (:frame, h: { dst: int64, src: int64, ethertype: int64 }, _payload: string) -> case fan_out(st, frame, from, h.dst) > 0 of {
+            true -> counted(st, 0, 1, 0);
+            false -> counted(st, 0, 0, 1)
+        };
+        (:rejected, _why: atom) -> counted(st, 0, 0, 1)
+    }
+}
+
+// Delivers the frame, now or after the configured delay.
+fn route(frame: string, from: actor_ref, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    case st.cfg.delay_ms > 0 of {
+        false -> deliver_now(frame, from, st);
+        true -> {
+            sequence proc[concurrency]
+                delay: uint64 <- to_uint64(st.cfg.delay_ms);
+                _: timer_ref <- send_after(delay, self(), (:deliver, frame, from) impl ActorMessage {})
+            produces
+                pure st
+            end
+        }
+    }
+}
+
+// Routes the held frame, if there is one.
+fn release(st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    case st.hold.holding of {
+        false -> st;
+        true -> route(st.hold.frame, st.hold.from, with_hold(st, no_hold()))
+    }
+}
+
+// ---- messages -----------------------------------------------------------------------------------
+
+fn on_attach(owner: actor_ref, m: int64, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    sequence proc[mem(normal)]
+        ports: List[{ mac: int64, owner: actor_ref }, mem(normal)] <- prepend[{ mac: int64, owner: actor_ref }, mem(normal)]({ mac: m, owner: owner }, st.ports);
+        _: boolean <- homa_nic@link_up(owner, m, mtu());
+        _: boolean <- homa_nic@tx_credit(owner, st.cfg.credit)
+    produces
+        pure with_ports(st, ports)
+    end
+}
+
+fn captured(frame: string, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    case st.cfg.capture of {
+        false -> st;
+        true -> {
+            sequence proc[mem(normal), concurrency]
+                now: int64 <- monotonic_time();
+                parts: List[string, mem(normal)] <- [st.pcap, homa_pcap@record(now - st.cfg.origin, frame)];
+                joined: string <- join_all(parts)
+            produces
+                pure with_pcap(st, joined)
+            end
+        }
+    }
+}
+
+fn join_all(parts: List[string, mem(normal)]) -> string {
+    sequence proc[mem(normal), transport]
+        out: string <- join_bytes(parts)
+    produces
+        pure out
+    end
+}
+
+fn on_tx(frame: string, from: actor_ref, st0: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    sequence
+        _: boolean <- homa_nic@tx_credit(from, 1);
+        st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } <- counted(captured(frame, st0), 1, 0, 0)
+    produces
+        pure decide(frame, from, st, st.count.seen)
+    end
+}
+
+fn decide(frame: string, from: actor_ref, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }, n: int64) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    case length_bytes(frame) > homa_eth@header_size() + mtu() of {
+        true -> counted(st, 0, 0, 1);
+        false -> case st.cfg.drop_every > 0 and n % st.cfg.drop_every == 0 of {
+            true -> counted(st, 0, 0, 1);
+            false -> case st.cfg.reorder_every > 0 and n % st.cfg.reorder_every == 0 and not st.hold.holding of {
+                true -> with_hold(st, { holding: true, frame: frame, from: from });
+                false -> release(route(frame, from, st))
+            }
+        }
+    }
+}
+
+fn on_impair(drop_every: int64, delay_ms: int64, reorder_every: int64, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    with_cfg(st, { credit: st.cfg.credit, drop_every: drop_every, delay_ms: delay_ms, reorder_every: reorder_every, capture: st.cfg.capture, origin: st.cfg.origin })
+}
+
+fn on_capture(on: boolean, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    sequence proc[concurrency]
+        now: int64 <- monotonic_time()
+    produces
+        pure case on of {
+            true -> with_pcap(with_cfg(st, { credit: st.cfg.credit, drop_every: st.cfg.drop_every, delay_ms: st.cfg.delay_ms, reorder_every: st.cfg.reorder_every, capture: true, origin: now }), "");
+            false -> with_cfg(st, { credit: st.cfg.credit, drop_every: st.cfg.drop_every, delay_ms: st.cfg.delay_ms, reorder_every: st.cfg.reorder_every, capture: false, origin: st.cfg.origin })
+        }
+    end
+}
+
+fn hex_digit(d: int64) -> string {
+    substring("0123456789abcdef", d, d + 1)
+}
+
+// The bytes start..stop-1 of s as lowercase hex.
+fn hex(s: string, i: int64, stop: int64) -> string {
+    case i >= stop of {
+        true -> "";
+        false -> {
+            b: int64 <- homa_bytes@at(s, i);
+            sequence proc[mem(normal)]
+                parts: List[string, mem(normal)] <- [hex_digit(b / 16), hex_digit(b % 16), hex(s, i + 1, stop)]
+            produces
+                pure join_all(parts)
+            end
+        }
+    }
+}
+
+fn print_hex_lines(s: string, i: int64) -> atom {
+    n: int64 <- length_bytes(s);
+    case i >= n of {
+        true -> :ok;
+        false -> {
+            stop: int64 <- case i + 32 > n of { true -> n; false -> i + 32 };
+            sequence proc[device_io]
+                _: atom <- println(hex(s, i, stop))
+            produces
+                pure print_hex_lines(s, stop)
+            end
+        }
+    }
+}
+
+// Prints the capture as a pcap file in hex, 32 bytes a line, between the lines
+// "-----BEGIN PCAP-----" and "-----END PCAP-----" (tools/extract_pcap.sh turns them into a file),
+// then tells reply_to (:dumped, n), n the size of the file in bytes.
+fn on_dump(reply_to: actor_ref, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    sequence proc[mem(normal), device_io, concurrency]
+        parts: List[string, mem(normal)] <- [homa_pcap@file_header(), st.pcap];
+        file: string <- join_all(parts);
+        _: atom <- println("-----BEGIN PCAP-----");
+        _: atom <- print_hex_lines(file, 0);
+        _: atom <- println("-----END PCAP-----");
+        _: boolean <- cast(reply_to, (:dumped, length_bytes(file)) impl ActorMessage {})
+    produces
+        pure st
+    end
+}
+
+fn on_stats(reply_to: actor_ref, st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string } {
+    sequence proc[concurrency]
+        _: boolean <- cast(reply_to, (:sim_stats, st.count.seen, st.count.forwarded, st.count.dropped) impl ActorMessage {})
+    produces
+        pure st
+    end
+}
+
+// The switch's behaviour: spawn it with initial(credit), the transmit credit each port starts with.
+fn switch(msg: (:attach, actor_ref, int64) | (:tx, string, actor_ref) | (:deliver, string, actor_ref) | (:impair, int64, int64, int64) | (:capture, boolean) | (:dump_pcap, actor_ref) | (:stats, actor_ref), st: { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) -> (:no_reply, { ports: List[{ mac: int64, owner: actor_ref }, mem(normal)], cfg: { credit: int64, drop_every: int64, delay_ms: int64, reorder_every: int64, capture: boolean, origin: int64 }, count: { seen: int64, forwarded: int64, dropped: int64 }, hold: { holding: boolean, frame: string, from: actor_ref }, pcap: string }) {
+    case msg of {
+        (:attach, owner: actor_ref, m: int64) -> (:no_reply, on_attach(owner, m, st));
+        (:tx, frame: string, from: actor_ref) -> (:no_reply, on_tx(frame, from, st));
+        (:deliver, frame: string, from: actor_ref) -> (:no_reply, deliver_now(frame, from, st));
+        (:impair, drop_every: int64, delay_ms: int64, reorder_every: int64) -> (:no_reply, on_impair(drop_every, delay_ms, reorder_every, st));
+        (:capture, on: boolean) -> (:no_reply, on_capture(on, st));
+        (:dump_pcap, reply_to: actor_ref) -> (:no_reply, on_dump(reply_to, st));
+        (:stats, reply_to: actor_ref) -> (:no_reply, on_stats(reply_to, st))
+    }
+}

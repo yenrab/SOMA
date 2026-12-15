@@ -1,0 +1,194 @@
+// Tests for homa_eth, homa_arp, homa_ipv4 and homa_pcap, and for a Homa packet carried in IPv4 in Ethernet.
+
+use homa_eth;
+use homa_arp;
+use homa_ipv4;
+use homa_wire;
+use homa_bytes;
+use homa_pcap;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn mac_a() -> int64 {
+    homa_eth@mac(2, 0, 0, 0, 0, 1)
+}
+
+fn mac_b() -> int64 {
+    homa_eth@mac(2, 0, 0, 0, 0, 2)
+}
+
+// ---- eth ----
+
+fn eth_round_trip() -> boolean {
+    f: string <- homa_eth@encode(mac_b(), mac_a(), homa_eth@type_ipv4(), "xyz");
+    case homa_eth@decode(f) of {
+        (:frame, h: { dst: int64, src: int64, ethertype: int64 }, payload: string) -> length_bytes(f) == 60 and h.dst == mac_b() and h.src == mac_a() and h.ethertype == 2048 and length_bytes(payload) == 46 and homa_bytes@slice(payload, 0, 3) == "xyz";
+        _: atom -> false
+    }
+}
+
+fn eth_layout() -> boolean {
+    f: string <- homa_eth@encode(homa_eth@broadcast(), mac_a(), homa_eth@type_arp(), "");
+    homa_bytes@at(f, 0) == 255 and homa_bytes@at(f, 5) == 255 and homa_bytes@at(f, 6) == 2 and homa_bytes@at(f, 11) == 1 and homa_bytes@rd16(f, 12) == 2054
+}
+
+fn eth_short() -> boolean {
+    case homa_eth@decode("too short") of {
+        (:rejected, r: atom) -> r == :too_short;
+        _: atom -> false
+    }
+}
+
+// ---- arp ----
+
+fn arp_request_round_trip() -> boolean {
+    p: string <- homa_arp@encode_request(mac_a(), homa_ipv4@addr(10, 0, 0, 1), homa_ipv4@addr(10, 0, 0, 2));
+    case homa_arp@decode(p) of {
+        (:request, f: { sha: int64, spa: int64, tha: int64, tpa: int64 }) -> length_bytes(p) == 28 and f.sha == mac_a() and f.spa == homa_ipv4@addr(10, 0, 0, 1) and f.tha == 0 and f.tpa == homa_ipv4@addr(10, 0, 0, 2);
+        _: atom -> false
+    }
+}
+
+fn arp_reply_round_trip() -> boolean {
+    p: string <- homa_arp@encode_reply(mac_b(), homa_ipv4@addr(10, 0, 0, 2), mac_a(), homa_ipv4@addr(10, 0, 0, 1));
+    case homa_arp@decode(p) of {
+        (:reply, f: { sha: int64, spa: int64, tha: int64, tpa: int64 }) -> f.sha == mac_b() and f.spa == homa_ipv4@addr(10, 0, 0, 2) and f.tha == mac_a() and f.tpa == homa_ipv4@addr(10, 0, 0, 1);
+        _: atom -> false
+    }
+}
+
+fn found_as(r: (:found, int64) | :missing, want: int64) -> boolean {
+    case r of {
+        (:found, m: int64) -> m == want;
+        :missing -> false
+    }
+}
+
+fn is_missing(r: (:found, int64) | :missing) -> boolean {
+    case r of {
+        (:found, _m: int64) -> false;
+        :missing -> true
+    }
+}
+
+fn arp_cache() -> boolean {
+    c1: List[{ ip: int64, mac: int64 }, mem(normal)] <- homa_arp@learn(homa_arp@empty_cache(), 1, 100);
+    c2: List[{ ip: int64, mac: int64 }, mem(normal)] <- homa_arp@learn(c1, 2, 200);
+    c3: List[{ ip: int64, mac: int64 }, mem(normal)] <- homa_arp@learn(c2, 1, 111);
+    found_as(homa_arp@lookup(c3, 1), 111) and found_as(homa_arp@lookup(c3, 2), 200) and is_missing(homa_arp@lookup(c3, 3))
+}
+
+// ---- ipv4 ----
+
+// The header 4500 0073 0000 4000 4011 b861 c0a8 0001 c0a8 00c7: its checksum is 0xb861.
+fn ipv4_known_checksum() -> boolean {
+    h: { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 } <- { tos: 0, ident: 0, ttl: 64, protocol: 17, src: homa_ipv4@addr(192, 168, 0, 1), dst: homa_ipv4@addr(192, 168, 0, 199) };
+    p: string <- homa_ipv4@encode(h, homa_bytes@zeros(95));
+    homa_bytes@rd16(p, 10) == 47201 and homa_bytes@rd16(p, 2) == 115 and homa_bytes@at(p, 0) == 69
+}
+
+fn hdr() -> { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 } {
+    { tos: homa_ipv4@tos_for_priority(5), ident: 7, ttl: 64, protocol: homa_ipv4@proto_homa(), src: homa_ipv4@addr(10, 0, 0, 1), dst: homa_ipv4@addr(10, 0, 0, 2) }
+}
+
+fn ipv4_round_trip() -> boolean {
+    p: string <- homa_ipv4@encode(hdr(), "payload!");
+    case homa_ipv4@decode(homa_bytes@join2(p, homa_bytes@zeros(10))) of {
+        (:packet, h: { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, payload: string) -> h.tos == 160 and h.ident == 7 and h.ttl == 64 and h.protocol == 146 and h.src == homa_ipv4@addr(10, 0, 0, 1) and h.dst == homa_ipv4@addr(10, 0, 0, 2) and payload == "payload!";
+        _: atom -> false
+    }
+}
+
+fn with_byte(s: string, i: int64, b: int64) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [homa_bytes@slice(s, 0, i), homa_bytes@u8(b), homa_bytes@from(s, i + 1)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+fn ipv4_rejected(p: string, why: atom) -> boolean {
+    case homa_ipv4@decode(p) of {
+        (:rejected, r: atom) -> r == why;
+        _: atom -> false
+    }
+}
+
+// ---- the whole stack: Homa in IPv4 in Ethernet ----
+
+fn stacked_frame() -> string {
+    homa: string <- homa_wire@encode_grant({ sport: 40000, dport: 99, sender_id: 8 }, { offset: 20000, priority: 6 });
+    ip: string <- homa_ipv4@encode(hdr(), homa);
+    homa_eth@encode(mac_b(), mac_a(), homa_eth@type_ipv4(), ip)
+}
+
+fn grant_of(homa: string) -> boolean {
+    case homa_wire@decode(homa) of {
+        (:grant, c: { sport: int64, dport: int64, sender_id: int64 }, g: { offset: int64, priority: int64 }) -> c.sport == 40000 and c.dport == 99 and c.sender_id == 8 and g.offset == 20000 and g.priority == 6;
+        _: atom -> false
+    }
+}
+
+fn ip_of(payload: string) -> boolean {
+    case homa_ipv4@decode(payload) of {
+        (:packet, h: { tos: int64, ident: int64, ttl: int64, protocol: int64, src: int64, dst: int64 }, homa: string) -> h.protocol == homa_ipv4@proto_homa() and grant_of(homa);
+        _: atom -> false
+    }
+}
+
+fn stack_round_trip() -> boolean {
+    case homa_eth@decode(stacked_frame()) of {
+        (:frame, h: { dst: int64, src: int64, ethertype: int64 }, payload: string) -> h.ethertype == homa_eth@type_ipv4() and ip_of(payload);
+        _: atom -> false
+    }
+}
+
+// ---- pcap ----
+
+// The libpcap header, little-endian: magic d4 c3 b2 a1, version 2.4, snaplen 65535, link type 1.
+fn pcap_header() -> boolean {
+    h: string <- homa_pcap@file_header();
+    length_bytes(h) == 24 and homa_bytes@at(h, 0) == 212 and homa_bytes@at(h, 3) == 161 and homa_bytes@at(h, 4) == 2 and homa_bytes@at(h, 6) == 4 and homa_bytes@at(h, 16) == 255 and homa_bytes@at(h, 17) == 255 and homa_bytes@at(h, 20) == 1
+}
+
+// 2.5 seconds after the origin: ts_sec 2, ts_usec 500000 (0x07a120), lengths 3, then the frame.
+fn pcap_record() -> boolean {
+    r: string <- homa_pcap@record(2500000000, "abc");
+    length_bytes(r) == 19 and homa_bytes@at(r, 0) == 2 and homa_bytes@at(r, 4) == 32 and homa_bytes@at(r, 5) == 161 and homa_bytes@at(r, 6) == 7 and homa_bytes@at(r, 8) == 3 and homa_bytes@at(r, 12) == 3 and homa_bytes@slice(r, 16, 19) == "abc"
+}
+
+fn main() -> atom {
+    p: string <- homa_ipv4@encode(hdr(), "payload!");
+    e1: boolean <- check("eth round trip and padding", eth_round_trip());
+    e2: boolean <- check("eth layout", eth_layout());
+    e3: boolean <- check("eth too short", eth_short());
+    e4: boolean <- check("eth group bit", homa_eth@is_group(homa_eth@broadcast()) and not homa_eth@is_group(mac_a()));
+    a1: boolean <- check("arp request round trip", arp_request_round_trip());
+    a2: boolean <- check("arp reply round trip", arp_reply_round_trip());
+    a3: boolean <- check("arp cache", arp_cache());
+    a4: boolean <- check("arp rejects other protocols", case homa_arp@decode(homa_bytes@zeros(28)) of { (:rejected, r: atom) -> r == :not_ipv4_ethernet; _: atom -> false });
+    i1: boolean <- check("ipv4 known checksum", ipv4_known_checksum());
+    i2: boolean <- check("ipv4 round trip", ipv4_round_trip());
+    i3: boolean <- check("ipv4 bad checksum", ipv4_rejected(with_byte(p, 8, 63), :bad_checksum));
+    i4: boolean <- check("ipv4 not version 4", ipv4_rejected(with_byte(p, 0, 101), :not_ipv4));
+    i5: boolean <- check("ipv4 truncated", ipv4_rejected(homa_bytes@slice(p, 0, 22), :bad_length));
+    s1: boolean <- check("homa in ipv4 in ethernet", stack_round_trip());
+    p1: boolean <- check("pcap file header", pcap_header());
+    p2: boolean <- check("pcap record", pcap_record());
+    case e1 and e2 and e3 and e4 and a1 and a2 and a3 and a4 and i1 and i2 and i3 and i4 and i5 and s1 and p1 and p2 of {
+        true -> :ok;
+        false -> :fail
+    }
+}

@@ -1,0 +1,162 @@
+// Tests for homa_wire: every packet type round-trips, the bytes sit at the offsets of Linux homa_wire.h,
+// and malformed packets are rejected with the documented reason.
+
+use homa_wire;
+use homa_bytes;
+
+fn check(name: string, ok: boolean) -> boolean {
+    case ok of {
+        true -> true;
+        false -> {
+            sequence proc[device_io]
+                _: atom <- print("FAIL ");
+                _: atom <- println(name)
+            produces
+                pure false
+            end
+        }
+    }
+}
+
+fn hdr() -> { sport: int64, dport: int64, sender_id: int64 } {
+    { sport: 40000, dport: 99, sender_id: 1234567890124 }
+}
+
+fn same_common(c: { sport: int64, dport: int64, sender_id: int64 }) -> boolean {
+    c.sport == 40000 and c.dport == 99 and c.sender_id == 1234567890124
+}
+
+fn data_fields() -> { msg_length: int64, incoming: int64, ack_client_id: int64, ack_server_port: int64, cutoff_version: int64, retransmit: boolean, offset: int64 } {
+    { msg_length: 100000, incoming: 10000, ack_client_id: 42, ack_server_port: 99, cutoff_version: 3, retransmit: true, offset: 1400 }
+}
+
+fn data_packet() -> string {
+    homa_wire@encode_data(hdr(), data_fields(), "hello homa")
+}
+
+fn data_round_trip() -> boolean {
+    case homa_wire@decode(data_packet()) of {
+        (:data, c: { sport: int64, dport: int64, sender_id: int64 }, e: { msg_length: int64, incoming: int64, ack_client_id: int64, ack_server_port: int64, cutoff_version: int64, retransmit: boolean, offset: int64 }, payload: string) -> same_common(c) and e.msg_length == 100000 and e.incoming == 10000 and e.ack_client_id == 42 and e.ack_server_port == 99 and e.cutoff_version == 3 and e.retransmit and e.offset == 1400 and payload == "hello homa";
+        _: atom -> false
+    }
+}
+
+// The kernel's offsets: type at 11, doff at 12, sender_id at 20, msg_length at 28, ack at 36,
+// cutoff_version at 46, retransmit at 48, offset at 52, data at 56.
+fn data_layout() -> boolean {
+    p: string <- data_packet();
+    length_bytes(p) == 66 and homa_bytes@rd16(p, 0) == 40000 and homa_bytes@rd16(p, 2) == 99 and homa_bytes@at(p, 11) == 16 and homa_bytes@at(p, 12) == 208 and homa_bytes@at(p, 13) == 6 and homa_bytes@rd16(p, 18) == 47485 and homa_bytes@rd64(p, 20) == 1234567890124 and homa_bytes@rd32(p, 28) == 100000 and homa_bytes@rd32(p, 32) == 10000 and homa_bytes@rd64(p, 36) == 42 and homa_bytes@rd16(p, 44) == 99 and homa_bytes@rd16(p, 46) == 3 and homa_bytes@at(p, 48) == 1 and homa_bytes@rd32(p, 52) == 1400 and homa_bytes@at(p, 56) == 104
+}
+
+fn grant_round_trip() -> boolean {
+    p: string <- homa_wire@encode_grant(hdr(), { offset: 70000, priority: 5 });
+    size_ok: boolean <- length_bytes(p) == 33 and homa_bytes@at(p, 11) == 17 and homa_bytes@at(p, 12) == 80;
+    case homa_wire@decode(p) of {
+        (:grant, c: { sport: int64, dport: int64, sender_id: int64 }, g: { offset: int64, priority: int64 }) -> size_ok and same_common(c) and g.offset == 70000 and g.priority == 5;
+        _: atom -> false
+    }
+}
+
+fn resend_round_trip(length: int64) -> boolean {
+    p: string <- homa_wire@encode_resend(hdr(), { offset: 2800, length: length, priority: 7 });
+    case homa_wire@decode(p) of {
+        (:resend, c: { sport: int64, dport: int64, sender_id: int64 }, r: { offset: int64, length: int64, priority: int64 }) -> length_bytes(p) == 37 and same_common(c) and r.offset == 2800 and r.length == length and r.priority == 7;
+        _: atom -> false
+    }
+}
+
+fn resend_all_on_wire() -> boolean {
+    p: string <- homa_wire@encode_resend(hdr(), { offset: 0, length: 0 - 1, priority: 0 });
+    homa_bytes@rd32(p, 32) == 4294967295
+}
+
+fn control_round_trip(kind: atom) -> boolean {
+    p: string <- homa_wire@encode_control(kind, hdr());
+    case homa_wire@decode(p) of {
+        (:control, k: atom, c: { sport: int64, dport: int64, sender_id: int64 }) -> length_bytes(p) == 28 and k == kind and same_common(c);
+        _: atom -> false
+    }
+}
+
+fn sum_list(xs: List[int64, mem(normal)]) -> int64 {
+    case xs of {
+        []: List[int64, mem(normal)] -> 0;
+        [x: int64, rest: List[int64, mem(normal)]] -> x + sum_list(rest)
+    }
+}
+
+fn cutoffs_round_trip() -> boolean {
+    sequence proc[mem(normal)]
+        cuts: List[int64, mem(normal)] <- [100, 200, 400, 800, 1600, 3200, 6400, 1000000];
+        p: string <- homa_wire@encode_cutoffs(hdr(), { cutoffs: cuts, cutoff_version: 9 })
+    produces
+        pure case homa_wire@decode(p) of {
+            (:cutoffs, c: { sport: int64, dport: int64, sender_id: int64 }, k: { cutoffs: List[int64, mem(normal)], cutoff_version: int64 }) -> length_bytes(p) == 62 and same_common(c) and k.cutoff_version == 9 and length[int64, mem(normal)](k.cutoffs) == 8 and head[int64, mem(normal)](k.cutoffs) == 100 and sum_list(k.cutoffs) == 1012700;
+            _: atom -> false
+        }
+    end
+}
+
+fn second_ack_ok(got: List[{ client_id: int64, server_port: int64 }, mem(normal)]) -> boolean {
+    case got of {
+        [_first: { client_id: int64, server_port: int64 }, rest: List[{ client_id: int64, server_port: int64 }, mem(normal)]] -> case rest of {
+            [a: { client_id: int64, server_port: int64 }, _more: List[{ client_id: int64, server_port: int64 }, mem(normal)]] -> a.client_id == 12 and a.server_port == 98;
+            _: List[{ client_id: int64, server_port: int64 }, mem(normal)] -> false
+        };
+        _: List[{ client_id: int64, server_port: int64 }, mem(normal)] -> false
+    }
+}
+
+fn ack_round_trip() -> boolean {
+    sequence proc[mem(normal)]
+        acks: List[{ client_id: int64, server_port: int64 }, mem(normal)] <- [{ client_id: 10, server_port: 99 }, { client_id: 12, server_port: 98 }];
+        p: string <- homa_wire@encode_ack(hdr(), acks)
+    produces
+        pure case homa_wire@decode(p) of {
+            (:ack, c: { sport: int64, dport: int64, sender_id: int64 }, got: List[{ client_id: int64, server_port: int64 }, mem(normal)]) -> length_bytes(p) == 80 and same_common(c) and length[{ client_id: int64, server_port: int64 }, mem(normal)](got) == 2 and second_ack_ok(got);
+            _: atom -> false
+        }
+    end
+}
+
+fn rejected_as(p: string, why: atom) -> boolean {
+    case homa_wire@decode(p) of {
+        (:rejected, r: atom) -> r == why;
+        _: atom -> false
+    }
+}
+
+// The packet with the byte at i replaced by b.
+fn with_byte(s: string, i: int64, b: int64) -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [homa_bytes@slice(s, 0, i), homa_bytes@u8(b), homa_bytes@from(s, i + 1)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+fn main() -> atom {
+    grant: string <- homa_wire@encode_grant(hdr(), { offset: 1, priority: 0 });
+    r1: boolean <- check("data round trip", data_round_trip());
+    r2: boolean <- check("data layout matches homa_wire.h", data_layout());
+    r3: boolean <- check("grant round trip", grant_round_trip());
+    r4: boolean <- check("resend round trip", resend_round_trip(1400));
+    r5: boolean <- check("resend everything round trip", resend_round_trip(0 - 1));
+    r6: boolean <- check("resend everything on the wire", resend_all_on_wire());
+    r7: boolean <- check("rpc_unknown round trip", control_round_trip(:rpc_unknown));
+    r8: boolean <- check("busy round trip", control_round_trip(:busy));
+    r9: boolean <- check("freeze round trip", control_round_trip(:freeze));
+    r10: boolean <- check("need_ack round trip", control_round_trip(:need_ack));
+    r11: boolean <- check("cutoffs round trip", cutoffs_round_trip());
+    r12: boolean <- check("ack round trip", ack_round_trip());
+    x1: boolean <- check("empty rejected", rejected_as("", :too_short));
+    x2: boolean <- check("short grant rejected", rejected_as(homa_bytes@slice(grant, 0, 32), :too_short));
+    x3: boolean <- check("unknown type rejected", rejected_as(with_byte(grant, 11, 99), :unknown_type));
+    x4: boolean <- check("huge id rejected", rejected_as(with_byte(grant, 20, 200), :bad_id));
+    i1: boolean <- check("local id", homa_wire@local_id(10) == 11 and homa_wire@local_id(11) == 10);
+    i2: boolean <- check("client id", homa_wire@is_client_id(10) and not homa_wire@is_client_id(11));
+    case r1 and r2 and r3 and r4 and r5 and r6 and r7 and r8 and r9 and r10 and r11 and r12 and x1 and x2 and x3 and x4 and i1 and i2 of {
+        true -> :ok;
+        false -> :fail
+    }
+}

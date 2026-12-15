@@ -1,0 +1,29 @@
+// homa_pcap: the classic libpcap capture file format, so that frames can be opened in Wireshark or tcpdump.
+// Pure: the caller writes the bytes. Little-endian, microsecond timestamps, link type 1 (Ethernet).
+//
+//   file header (24 bytes): magic 0xa1b2c3d4, version 2.4, thiszone 0, sigfigs 0, snaplen 65535,
+//                           network 1
+//   per frame (16 bytes + frame): ts_sec, ts_usec, incl_len, orig_len
+
+use homa_bytes;
+
+export file_header/0;
+export record/2;
+
+fn file_header() -> string {
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [homa_bytes@le32(2712847316), homa_bytes@le16(2), homa_bytes@le16(4), homa_bytes@le32(0), homa_bytes@le32(0), homa_bytes@le32(65535), homa_bytes@le32(1)]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
+
+// One captured frame, time_ns nanoseconds after the capture's origin.
+fn record(time_ns: int64, frame: string) -> string {
+    n: int64 <- length_bytes(frame);
+    sequence proc[mem(normal)]
+        parts: List[string, mem(normal)] <- [homa_bytes@le32(time_ns / 1000000000), homa_bytes@le32((time_ns % 1000000000) / 1000), homa_bytes@le32(n), homa_bytes@le32(n), frame]
+    produces
+        pure homa_bytes@join(parts)
+    end
+}
