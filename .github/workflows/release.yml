@@ -60,9 +60,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux only (2026-12-15): no macOS runs.
         include:
-          - platform: macos-applesilicon
-            runner: macos-latest
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
           - platform: linux-x86_64
