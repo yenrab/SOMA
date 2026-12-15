@@ -22,7 +22,7 @@ spec = "SPEC.md"                   # the specification AI agents and people read
 
 [silica]
 compiler = "999887"                # the oldest compiler release number this was tested with
-targets = ["macos-applesilicon", "linux-aarch64", "linux-x86_64"]
+targets = ["linux-aarch64", "linux-x86_64"]
 effects = []                       # effects the exported functions declare (e.g. "device_io", "mem(normal)")
 
 [modules]
