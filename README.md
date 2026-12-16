@@ -68,6 +68,69 @@ SOMA implements Homa in Silica, with the wire format of the Linux implementation
 code in it and it uses no FFI: the network card is reached only through Silica's device prims
 (`map_device`, `peek`, `poke`) inside a supervised `:device` actor.
 
+## The `:device` flavor
+
+SOMA's network driver runs as a **`:device` child** of the application's supervisor. `:device` is a value
+of the `flavor` field of a supervisor child spec, beside `:plain` (an ordinary actor) and `:dangerous`
+(an actor that calls C through FFI). It marks the child as a **device worker**: an actor that drives
+hardware itself, in Silica, with `map_device`, `peek` and `poke`. The flavor was added in the
+[silica-for-homa](https://github.com/yenrab/silica-for-homa/blob/main/README.md) fork for this work.
+
+A device worker needs it because a restart does not reset the hardware. A crashed worker can leave a
+card half set up, with stale rings or an interrupt still armed, and starting the actor again from its
+initial state does not undo that. So for a `:device` child:
+
+- **`:recover` comes first, every time.** On the first start and on every restart, the supervisor puts
+  `:recover` in the child's mailbox before any client can reach it. The worker resets its device there and
+  sets it up from nothing.
+- **Its device memory is released when it ends.** Each device window belongs to the first actor that maps
+  it, and no other actor may map it meanwhile. When the worker ends, for any reason, its windows are freed,
+  so the restarted worker can map the same device again.
+- **It is in the device registry.** Clients reach it by name with `cast_device_registered`.
+- **Its interrupts come to it.** On the raw x86-64 target, a PCI function's interrupt arrives as an `:irq`
+  message to the actor that owns that function, its driver.
+
+The compiler checks that the child's id begins with `:device_` (E2233), that its behaviour is cast-only
+(E2095), and that its message type includes `:recover` (E2094).
+
+The driver's child spec, from the raw-VM programs (`add_nic` in
+[`raw_vm/device_homa_linux`](raw_vm/device_homa_linux/device_homa_linux.silica)):
+
+```silica
+call_supervisor(sup, {
+    op: :add_child,
+    child: {
+        id: :device_virtio_net,
+        agent_type: :worker,
+        initial_state: device_virtio_net@idle(),
+        behavior: device_virtio_net@worker,
+        restart: :permanent,
+        shutdown: 0,
+        flavor: :device, state_policy: state_policy(:keep_state_area)
+    }
+} impl SupervisorMessage {})
+```
+
+and its behaviour, in [`src/device_virtio_net.silica`](src/device_virtio_net.silica), takes
+`:recover | :irq | (:send, string)`. On `:recover` it calls `bring_up()`: it resets the virtio card,
+negotiates its features, builds its receive and transmit rings and programs its MSI-X interrupt.
+
+`:device` children are the intended way to write a driver in Silica, as an alternative to a `:dangerous`
+(FFI) child. That is guidance, not a rule the compiler enforces.
+
+Where it is specified, in the fork:
+
+- [Silica language specification](https://github.com/yenrab/silica-for-homa/blob/main/compiler/design_documents/silica-specification.md), §15.4.13.2,
+  "Device children": the rules, an example, and where the compiler and runtime implement them;
+- [Device actor specification](https://github.com/yenrab/silica-for-homa/blob/main/compiler/design_documents/silica_device_actor_specification.md),
+  [§8 Supervision](https://github.com/yenrab/silica-for-homa/blob/main/compiler/design_documents/silica_device_actor_specification.md#8-supervision) and
+  [§9 Runtime IRQ contract](https://github.com/yenrab/silica-for-homa/blob/main/compiler/design_documents/silica_device_actor_specification.md#9-runtime-irq-contract);
+- the `flavor` field's documentation in [`compiler/stdlib/Supervisor.silica`](https://github.com/yenrab/silica-for-homa/blob/main/compiler/stdlib/Supervisor.silica).
+
+The flavor works fully on the fork's `linux_x86_64` and `x86_64-pc_uefi` targets (`:recover` and the
+device registry), and window release and `:irq` delivery are in the `x86_64-pc_uefi` pack. The other
+emitters treat `:device` as `:plain` for now.
+
 ## The experiment
 
 ```
