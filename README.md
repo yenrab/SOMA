@@ -27,6 +27,14 @@ carry Homa, a raw program must:
 The measure of success is a SOMA program running raw in a virtual machine that talks Homa correctly
 with Linux's own Homa.
 
+## Compiler
+
+SOMA is built with a fork of the Silica compiler: **[yenrab/silica-for-homa](https://github.com/yenrab/silica-for-homa)**, branch
+[`x86_64-pc_uefi-target-sheet`](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet). The fork adds the raw x86-64 target,
+[`x86_64-pc_uefi`](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet/compiler/src/emitter/x86_64-pc_uefi) (its emitter, its board runtime in x86-64 assembly, and the tools that
+build a UEFI image and run it in QEMU), and the `:device` supervisor child flavor the driver uses.
+The hosted tests under `src/` build with the fork's `linux_x86_64` compiler as well.
+
 ## Homa
 
 [Homa](https://arxiv.org/abs/1803.09615) is a transport protocol for datacenter networks, designed by
@@ -104,7 +112,7 @@ The raw VM runs on nix, under these packages from Ubuntu 24.04:
 | GNU binutils (`ld`, `objcopy`) | 2.42 | Links the image with `-nostdlib` and turns it into a PE32+ UEFI application |
 | tcpdump | 4.99.4 | Packet captures |
 
-The QEMU command (`board/tools/run_in_qemu.sh` of the fork's `x86_64-pc_uefi` pack):
+The QEMU command ([`board/tools/run_in_qemu.sh`](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet/compiler/src/emitter/x86_64-pc_uefi/board/tools/run_in_qemu.sh) of the fork's `x86_64-pc_uefi` pack):
 
 ```bash
 qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 512 -smp 2 \
@@ -132,8 +140,8 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 512 -smp 2 \
   sudo ip link set silica0 master lxdbr0 up
   ```
 
-The raw image is built by the fork's compiler, `compiler/build/x86_64-pc_uefi/silica-compiler` (fork
-branch `x86_64-pc_uefi-target-sheet`), and the pack's `board/tools/build_image.sh`. The pack's
+The raw image is built by the [fork](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet)'s compiler, `compiler/build/x86_64-pc_uefi/silica-compiler`,
+and the pack's [`board/tools/build_image.sh`](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet/compiler/src/emitter/x86_64-pc_uefi/board/tools/build_image.sh). The pack's
 runtime is x86-64 assembly: it provides the processor setup, the page tables, the scheduler for
 every core, the device windows and the few C-library and system calls the Silica runtime expects.
 No C library, C startup code or C source goes into the image.
@@ -216,7 +224,7 @@ silica run . | ../../tools/extract_pcap.sh > capture.pcap
 tcpdump -nn -e -v -r capture.pcap
 ```
 
-The programs in `raw_vm/` are not built by CI: they need the fork's `x86_64-pc_uefi` compiler, QEMU
+The programs in `raw_vm/` are not built by CI: they need the [fork](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet)'s `x86_64-pc_uefi` compiler, QEMU
 with KVM, and for the Linux tests the `homa` VM and the tap device.
 
 ### Generated files
