@@ -206,6 +206,7 @@ of the Ryzen (through KVM), 512 MiB of memory and the virtio-net card.
 | [`SPEC.md`](SPEC.md) | The specification; it ships in the release |
 | [`src/`](src) | The modules (`homa_*.silica`, `device_virtio_net.silica`) and their tests (`*_test.silica`, not shipped) |
 | [`raw_vm/`](raw_vm) | The programs that run raw in QEMU, with their expected output, and the runner for the Linux tests |
+| [`raw_vm/tools/`](raw_vm/tools) | `build_raw.sh` (build a raw-VM program and run it in QEMU), `capture_client.sh` (the client test with a capture in the `homa` VM), `decode_pcap.py` (list and count a capture's Homa packets) |
 | [`templates/`](templates) | Sources of the generated files (below) |
 | [`examples/sim_capture/`](examples/sim_capture) | Two hosts on the simulated switch, with a packet capture |
 | [`tools/expand_types.py`](tools/expand_types.py) | Generates files from `templates/` |
