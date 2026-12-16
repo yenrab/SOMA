@@ -84,21 +84,24 @@ Two programs run raw in QEMU (both in [`raw_vm/`](raw_vm)), and each is checked 
 
 | Test | SOMA side (raw, in QEMU) | Linux side (in the LXD VM `homa`) | Result (2026-12-16) |
 |------|--------------------------|-----------------------------------|---------------------|
-| [`device_homa_linux`](raw_vm/device_homa_linux) | Homa client: a 100-byte call, then a 100000-byte call | HomaModule's `util/server` on port 4000 | Both responses whole; exit 0 |
-| [`device_homa_linux_server`](raw_vm/device_homa_linux_server) | Homa server: echoes each request on port 4000 | HomaModule's `util/homa_test` `rtt`: 30 calls of 100 bytes, then 30 of 100000 (10 warm-up calls in each) | All 60 answered, no errors from `homa_test` |
+| [`device_homa_linux`](raw_vm/device_homa_linux) | Homa client: a 100-byte call, then a 100000-byte call; it checks each response's length and keeps none of its bytes | HomaModule's `util/server` on port 4000 | Both responses whole; exit 0 |
+| [`device_homa_linux_server`](raw_vm/device_homa_linux_server) | Homa server: echoes each request on port 4000, collecting its bytes with `homa_collect` | HomaModule's `util/homa_test` `rtt`: 30 calls of 100 bytes, then 30 of 100000 (10 warm-up calls in each) | All 60 answered, no errors from `homa_test` |
 | [`device_vnet_arp`](raw_vm/device_vnet_arp) | The driver alone, killed and restarted by its supervisor | QEMU's user network | ARP answered before and after the restart |
 
 Captures taken in the `homa` VM show ARP, then DATA, GRANT, RESEND, BUSY, CUTOFFS, NEED_ACK and ACK
 packets exchanged between the two implementations, in both directions.
 
-Timing, from `homa_test` (mean round trip over 20 calls, three runs, nix otherwise idle):
+Timing, from `homa_test` calling SOMA (round trip over 20 calls, nix otherwise idle):
 
-| Message | First runs (2026-12-16, morning) | Now |
-|---------|----------------------------------|-----|
-| 100 bytes | 1.4 ms | about 0.26 ms (p90 0.3 to 0.5 ms) |
-| 100000 bytes | about 120 ms | 77 to 87 ms |
+| Message each way | First runs (2026-12-16, morning) | Now: min | Now: mean |
+|------------------|----------------------------------|----------|-----------|
+| 100 bytes | 1.4 ms | 0.18 ms | 0.23 to 0.26 ms |
+| 1,000 bytes | | 0.41 ms | 0.74 to 0.87 ms |
+| 10,000 bytes | | 3.5 ms | 8.7 to 9.0 ms |
+| 30,000 bytes | | 14 to 16 ms | 27 to 32 ms |
+| 100,000 bytes | about 120 ms | about 76 ms | 77 to 87 ms |
 
-What changed between the two columns:
+What changed between the first runs and now:
 - **Idle cores halt.** The raw runtime's idle cores, and its threads waiting in `poll`, `select` and
   `usleep`, used to spin. An idle SOMA server now costs about 7% of one host core, down from 199%.
 - **The card interrupts.** The driver used to poll the card every millisecond. The card now signals
@@ -106,10 +109,25 @@ What changed between the two columns:
 - **Byte strings are built in linear time.** `homa_bytes@zeros` and the driver's frame copy used to
   take time quadratic in a message's size. A 100 KB request body took about 9 ms to build, and other
   actors waited meanwhile.
+- **The DMA area is ordinary write-back memory.** It was mapped uncacheable; PCI DMA is
+  cache-coherent on x86. Moving a 1,500-byte frame now takes about 18 µs each way, down from 40 µs to
+  write and 82 µs to read.
+- **The node is a conduit.** It hands each received packet's bytes to the application as they
+  arrive and keeps none of them, as Linux Homa does; the application keeps them or not
+  (`homa_collect` reassembles for one that wants whole messages).
 
-Most of the remaining time in a 100000-byte call is SOMA's own processing of each packet in Silica:
-about 130 µs to send one and several hundred µs to receive one, so Linux waits on SOMA's grants. The
-cost of each step is still to be measured.
+Where the remaining time goes, as measured so far:
+- **The cost grows faster than the message.** The minimums fit 0.35 ms per KB plus 0.004 ms per KB²,
+  and every call pays it, not only the first.
+- **Silica copies an actor's whole state after every message it handles,** about 0.56 ns per byte of
+  state (measured hosted on Linux: 2.4 µs per message with an empty state, 58 µs with 100 KB). An
+  actor that holds a message's bytes pays that on each of its messages, so its cost per message grows
+  with the message's size. The sending node must hold its outgoing message until the peer is done with
+  it (Homa resends from it), and an application that keeps a whole message holds that. This is the
+  runtime's behaviour and is left as it is.
+- **Receiving costs about 470 µs per packet** on the client during a 100 KB response, much more than
+  the state copying accounts for. Where that time goes (the driver, the frontend, the node's decoding
+  and grant scheduling, the application) is not yet measured.
 
 [`raw_vm/run_with_linux_client.sh`](raw_vm/run_with_linux_client.sh) starts the raw VM, waits for
 it to say `serving`, runs `homa_test` from the `homa` VM and reports its errors and timings.
