@@ -35,6 +35,10 @@ SOMA is built with a fork of the Silica compiler: **[yenrab/silica-for-homa](htt
 build a UEFI image and run it in QEMU), and the `:device` supervisor child flavor the driver uses.
 The hosted tests under `src/` build with the fork's `linux_x86_64` compiler as well.
 
+What this work found about the compiler, its runtime and its tools (defects, costly behaviour, and the raw
+pack's bugs found and fixed) is in the fork:
+[SOMA findings](https://github.com/yenrab/silica-for-homa/blob/main/compiler/design_documents/soma_findings.md).
+
 ## Homa
 
 [Homa](https://arxiv.org/abs/1803.09615) is a transport protocol for datacenter networks, designed by
