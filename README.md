@@ -143,8 +143,10 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 512 -smp 2 \
 The raw image is built by the [fork](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet)'s compiler, `compiler/build/x86_64-pc_uefi/silica-compiler`,
 and the pack's [`board/tools/build_image.sh`](https://github.com/yenrab/silica-for-homa/tree/x86_64-pc_uefi-target-sheet/compiler/src/emitter/x86_64-pc_uefi/board/tools/build_image.sh). The pack's
 runtime is x86-64 assembly: it provides the processor setup, the page tables, the scheduler for
-every core, the device windows and the few C-library and system calls the Silica runtime expects.
-No C library, C startup code or C source goes into the image.
+every core and the device windows. The Silica runtime was written for Linux, so it calls C-library
+functions such as `memset` and `pthread_create` and makes a few Linux system calls. The pack answers
+those calls itself, with assembly functions of the same names, so no C library, C startup code or C
+source goes into the image.
 
 ### The Linux host, and where the Homa tools run
 
