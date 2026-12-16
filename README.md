@@ -91,10 +91,25 @@ Two programs run raw in QEMU (both in [`raw_vm/`](raw_vm)), and each is checked 
 Captures taken in the `homa` VM show ARP, then DATA, GRANT, RESEND, BUSY, CUTOFFS, NEED_ACK and ACK
 packets exchanged between the two implementations, in both directions.
 
-Timing, from `homa_test` (mean round trip): 1.4 ms for 100 bytes and about 120 ms for 100000 bytes.
-These figures are early. They were taken while nix was also running other work, and before two
-fixes to the raw runtime: idle cores used to spin rather than halt, and the driver polls the card
-every millisecond instead of taking its interrupts.
+Timing, from `homa_test` (mean round trip over 20 calls, three runs, nix otherwise idle):
+
+| Message | First runs (2026-12-16, morning) | Now |
+|---------|----------------------------------|-----|
+| 100 bytes | 1.4 ms | about 0.26 ms (p90 0.3 to 0.5 ms) |
+| 100000 bytes | about 120 ms | 77 to 87 ms |
+
+What changed between the two columns:
+- **Idle cores halt.** The raw runtime's idle cores, and its threads waiting in `poll`, `select` and
+  `usleep`, used to spin. An idle SOMA server now costs about 7% of one host core, down from 199%.
+- **The card interrupts.** The driver used to poll the card every millisecond. The card now signals
+  with MSI-X, and the pack casts `:irq` to the driver's worker.
+- **Byte strings are built in linear time.** `homa_bytes@zeros` and the driver's frame copy used to
+  take time quadratic in a message's size. A 100 KB request body took about 9 ms to build, and other
+  actors waited meanwhile.
+
+Most of the remaining time in a 100000-byte call is SOMA's own processing of each packet in Silica:
+about 130 µs to send one and several hundred µs to receive one, so Linux waits on SOMA's grants. The
+cost of each step is still to be measured.
 
 [`raw_vm/run_with_linux_client.sh`](raw_vm/run_with_linux_client.sh) starts the raw VM, waits for
 it to say `serving`, runs `homa_test` from the `homa` VM and reports its errors and timings.

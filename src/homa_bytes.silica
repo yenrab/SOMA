@@ -117,8 +117,18 @@ fn zero_list(n: int64) -> List[int64, mem(normal)] {
 }
 
 // n zero bytes ("" when n <= 0).
+// Built by doubling: a run of n bytes copies O(n) bytes, at a recursion depth of about log2(n / 64).
 fn zeros(n: int64) -> string {
-    byte_list(zero_list(n))
+    case n <= 64 of {
+        true -> byte_list(zero_list(n));
+        false -> {
+            half: string <- zeros(n / 2);
+            case n % 2 == 0 of {
+                true -> concat(half, half);
+                false -> concat(concat(half, half), byte_list(zero_list(1)))
+            }
+        }
+    }
 }
 
 // The byte at i (0..255). An i outside the string is a run-time failure: check lengths first.
