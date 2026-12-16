@@ -26,7 +26,9 @@
 // Priorities. Unscheduled packets of a message that fits in one packet use priority 7, the others 6;
 // scheduled packets use the priority of their latest grant (0 to max_sched_prio); control packets use 7.
 // The priority travels in the IPv4 type-of-service byte (homa_ipv4@tos_for_priority/1). This release
-// sends no CUTOFFS packets: every node uses the same fixed cutoffs.
+// sends no CUTOFFS packets: every node uses the same fixed cutoffs. It keeps the cutoff version each
+// peer announces in CUTOFFS and puts it in its DATA to that peer, as Linux expects; a Linux peer sends
+// CUTOFFS again whenever the version in a DATA packet differs from its own.
 //
 // Ids. A client numbers its RPCs 2, 4, 6, ...; the server's id for the same RPC is one more (homa_wire
 // @local_id/1). An RPC is found by its peer's address and port and its local id.
@@ -60,9 +62,10 @@ fn initial(cfg: «CFG», dev: actor_ref, mac: int64, ip: int64) -> «NS» {
         no_asked: List[int64, mem(normal)] <- empty[int64, mem(normal)]();
         no_ctrl: List[string, mem(normal)] <- empty[string, mem(normal)]();
         no_ports: List[{ port: int64, app: actor_ref }, mem(normal)] <- empty[{ port: int64, app: actor_ref }, mem(normal)]();
+        no_cutoffs: List[{ ip: int64, version: int64 }, mem(normal)] <- empty[{ ip: int64, version: int64 }, mem(normal)]();
         no_rpcs: «RPCS» <- empty[«RPC», mem(normal)]()
     produces
-        pure { cfg: cfg, dev: dev, mac: mac, ip: ip, up: false, credits: 0, arp: no_arp, asked: no_asked, ctrl: no_ctrl, ident: 1, next_id: 2, next_slot: 1, ports: no_ports, rpcs: no_rpcs }
+        pure { cfg: cfg, dev: dev, mac: mac, ip: ip, up: false, credits: 0, arp: no_arp, asked: no_asked, ctrl: no_ctrl, ident: 1, next_id: 2, next_slot: 1, ports: no_ports, rpcs: no_rpcs, cutoffs: no_cutoffs }
     end
 }
 
@@ -78,27 +81,67 @@ fn min2(a: int64, b: int64) -> int64 {
 // ---- state updates ------------------------------------------------------------------------------
 
 fn with_rpcs(st: «NS», rpcs: «RPCS») -> «NS» {
-    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: rpcs }
+    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: rpcs, cutoffs: st.cutoffs }
 }
 
 fn with_ctrl(st: «NS», ctrl: List[string, mem(normal)], ident: int64) -> «NS» {
-    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: ctrl, ident: ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs }
+    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: ctrl, ident: ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs, cutoffs: st.cutoffs }
 }
 
 fn with_credits(st: «NS», credits: int64) -> «NS» {
-    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs }
+    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs, cutoffs: st.cutoffs }
 }
 
 fn with_arp(st: «NS», arp: List[{ ip: int64, mac: int64 }, mem(normal)], asked: List[int64, mem(normal)]) -> «NS» {
-    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: arp, asked: asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs }
+    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: arp, asked: asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs, cutoffs: st.cutoffs }
 }
 
 fn with_up(st: «NS», up: boolean) -> «NS» {
-    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs }
+    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs, cutoffs: st.cutoffs }
 }
 
 fn with_ports(st: «NS», ports: List[{ port: int64, app: actor_ref }, mem(normal)]) -> «NS» {
-    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: ports, rpcs: st.rpcs }
+    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: ports, rpcs: st.rpcs, cutoffs: st.cutoffs }
+}
+
+fn with_cutoffs(st: «NS», cutoffs: List[{ ip: int64, version: int64 }, mem(normal)]) -> «NS» {
+    { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: st.next_id, next_slot: st.next_slot, ports: st.ports, rpcs: st.rpcs, cutoffs: cutoffs }
+}
+
+// The cutoff version a peer last sent in a CUTOFFS packet (0 before any). DATA to that peer carries it,
+// so a Linux peer sees its own version and stops sending CUTOFFS.
+fn cutoff_version_for(cutoffs: List[{ ip: int64, version: int64 }, mem(normal)], ip: int64) -> int64 {
+    case cutoffs.is_nil of {
+        true -> 0;
+        false -> case cutoffs.head.ip == ip of {
+            true -> cutoffs.head.version;
+            false -> cutoff_version_for(cutoffs.tail, ip)
+        }
+    }
+}
+
+fn without_peer(cutoffs: List[{ ip: int64, version: int64 }, mem(normal)], ip: int64) -> List[{ ip: int64, version: int64 }, mem(normal)] {
+    case cutoffs.is_nil of {
+        true -> cutoffs;
+        false -> case cutoffs.head.ip == ip of {
+            true -> cutoffs.tail;
+            false -> {
+                sequence proc[mem(normal)]
+                    rest: List[{ ip: int64, version: int64 }, mem(normal)] <- prepend[{ ip: int64, version: int64 }, mem(normal)](cutoffs.head, without_peer(cutoffs.tail, ip))
+                produces
+                    pure rest
+                end
+            }
+        }
+    }
+}
+
+fn on_cutoffs(st: «NS», src: int64, version: int64) -> «NS» {
+    sequence proc[mem(normal)]
+        cutoffs: List[{ ip: int64, version: int64 }, mem(normal)] <- prepend[{ ip: int64, version: int64 }, mem(normal)]({ ip: src, version: version }, without_peer(st.cutoffs, src))
+    produces
+        pure with_cutoffs(st, cutoffs)
+    end
 }
 
 // A new RPC is added with the next slot (and, for a client, the next id).
@@ -106,7 +149,7 @@ fn with_new_rpc(st: «NS», r: «RPC», next_id: int64) -> «NS» {
     sequence proc[mem(normal)]
         rpcs: «RPCS» <- prepend[«RPC», mem(normal)](r, st.rpcs)
     produces
-        pure { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: next_id, next_slot: st.next_slot + 1, ports: st.ports, rpcs: rpcs }
+        pure { cfg: st.cfg, dev: st.dev, mac: st.mac, ip: st.ip, up: st.up, credits: st.credits, arp: st.arp, asked: st.asked, ctrl: st.ctrl, ident: st.ident, next_id: next_id, next_slot: st.next_slot + 1, ports: st.ports, rpcs: rpcs, cutoffs: st.cutoffs }
     end
 }
 
@@ -300,7 +343,7 @@ fn send_data(st: «NS», r: «RPC») -> «NS» {
                 true -> unsched_prio(out.length);
                 false -> out.prio
             };
-            homa: string <- homa_wire@encode_data(common(r), { msg_length: out.length, incoming: min2(out.granted, out.length), ack_client_id: 0, ack_server_port: 0, cutoff_version: 0, retransmit: c.retransmit, offset: c.offset }, homa_outgoing@payload(out, c.offset, c.stop));
+            homa: string <- homa_wire@encode_data(common(r), { msg_length: out.length, incoming: min2(out.granted, out.length), ack_client_id: 0, ack_server_port: 0, cutoff_version: cutoff_version_for(st.cutoffs, r.peer), retransmit: c.retransmit, offset: c.offset }, homa_outgoing@payload(out, c.offset, c.stop));
             phase: atom <- case not r.client and homa_outgoing@fully_sent(out) of {
                 true -> :done;
                 false -> r.phase
@@ -553,6 +596,7 @@ fn on_homa(st: «NS», src: int64, p: string) -> «NS» {
         (:resend, c: { sport: int64, dport: int64, sender_id: int64 }, rs: { offset: int64, length: int64, priority: int64 }) -> on_resend(st, src, c, rs);
         (:control, k: atom, c: { sport: int64, dport: int64, sender_id: int64 }) -> on_control(st, src, k, c);
         (:ack, c: { sport: int64, dport: int64, sender_id: int64 }, acks: List[{ client_id: int64, server_port: int64 }, mem(normal)]) -> on_acks(st, src, c.sport, acks);
+        (:cutoffs, c: { sport: int64, dport: int64, sender_id: int64 }, k: { cutoffs: List[int64, mem(normal)], cutoff_version: int64 }) -> on_cutoffs(st, src, k.cutoff_version);
         _: atom -> st
     }
 }
