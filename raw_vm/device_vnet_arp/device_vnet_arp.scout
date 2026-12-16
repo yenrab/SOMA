@@ -1,0 +1,6 @@
+link up: 52:54:00:5a:00:01
+arp reply: 10.0.2.2 is 52:55:0a:00:02:02
+link down: :device_restarted
+link up: 52:54:00:5a:00:01
+arp reply: 10.0.2.2 is 52:55:0a:00:02:02
+0

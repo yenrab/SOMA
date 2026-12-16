@@ -1,0 +1,327 @@
+// device_vnet_arp: the virtio-net frame device (device_virtio_net) on the raw x86_64-pc_uefi target, end to end,
+// across a crash of the device worker. The probe attaches to the frontend, waits for :link_up, and broadcasts
+// an ARP request for 10.0.2.2 from 10.0.2.15 (QEMU's user network: the gateway answers ARP). On the first reply
+// it kills the device worker (kill_abnormal). The supervisor restarts that :device child; its first message,
+// :recover, resets the device and brings it up again, mapping the same windows (which the runtime released
+// when the old worker ended). The frontend reports :link_down then :link_up, the probe asks again, and the
+// second reply ends the program with status 0.
+//
+// Run in the raw VM with QEMU_NET=user (device_vnet_arp.qemu_net). Not a CI program: it needs the raw target.
+// Every actor is supervised: the frontend as a :plain child, the device worker as a :device child.
+// Expected:
+//   link up: 52:54:00:5a:00:01
+//   arp reply: 10.0.2.2 is 52:55:0a:00:02:02
+//   link down: :device_restarted
+//   link up: 52:54:00:5a:00:01
+//   arp reply: 10.0.2.2 is 52:55:0a:00:02:02
+// exit status 0
+use Supervisor;
+use homa_bytes;
+use homa_eth;
+use homa_arp;
+use homa_ipv4;
+use homa_nic;
+use device_virtio_net;
+impl ArpSup for Supervisor;
+
+fn hex2(n: int64) -> string {
+    digits: string <- "0123456789abcdef";
+    concat(substring(digits, n / 16, n / 16 + 1), substring(digits, n % 16, n % 16 + 1))
+}
+
+fn mac_text(m: int64) -> string {
+    b: string <- homa_bytes@be48(m);
+    concat(hex2(homa_bytes@at(b, 0)), concat(":", concat(hex2(homa_bytes@at(b, 1)), concat(":", concat(hex2(homa_bytes@at(b, 2)), concat(":", concat(hex2(homa_bytes@at(b, 3)), concat(":", concat(hex2(homa_bytes@at(b, 4)), concat(":", hex2(homa_bytes@at(b, 5)))))))))))
+}
+
+fn print_ip(a: int64) -> atom {
+    sequence proc[device_io]
+        _: atom <- print_int64(a / 16777216);
+        _: atom <- print(".");
+        _: atom <- print_int64((a / 65536) % 256);
+        _: atom <- print(".");
+        _: atom <- print_int64((a / 256) % 256);
+        _: atom <- print(".");
+        r: atom <- print_int64(a % 256)
+    produces
+        pure r
+    end
+}
+
+// The device worker, looked up through the supervisor and ended as a crash would end it.
+fn probe(msg: (:link_up, int64, int64) | (:tx_credit, int64) | (:rx, string) | (:link_down, atom), st: { dev: actor_ref, mac: int64, sup: supervisor_ref, round: int64 }) -> (:no_reply, { dev: actor_ref, mac: int64, sup: supervisor_ref, round: int64 }) {
+    sequence proc[concurrency, device_io]
+        next: { dev: actor_ref, mac: int64, sup: supervisor_ref, round: int64 } <- case msg of {
+            (:link_up, mac: int64, mtu: int64) -> {
+                _: atom <- println(concat("link up: ", mac_text(mac)));
+                request: string <- homa_arp@encode_request(mac, homa_ipv4@addr(10, 0, 2, 15), homa_ipv4@addr(10, 0, 2, 2));
+                frame: string <- homa_eth@encode(homa_eth@broadcast(), mac, homa_eth@type_arp(), request);
+                _: boolean <- homa_nic@transmit(st.dev, frame, self());
+                { dev: st.dev, mac: mac, sup: st.sup, round: st.round }
+            };
+            (:tx_credit, n: int64) -> st;
+            (:rx, frame: string) -> {
+                replies: int64 <- case homa_eth@decode(frame) of {
+                    (:frame, h: { dst: int64, src: int64, ethertype: int64 }, payload: string) -> case h.ethertype == homa_eth@type_arp() of {
+                        false -> 0;
+                        true -> case homa_arp@decode(payload) of {
+                            (:reply, a: { sha: int64, spa: int64, tha: int64, tpa: int64 }) -> {
+                                _: atom <- print("arp reply: ");
+                                _: atom <- print_ip(a.spa);
+                                _: atom <- println(concat(" is ", mac_text(a.sha)));
+                                _: boolean <- case st.round == 0 of {
+                                    true -> {
+                                        got: {
+                                            tag: :child_started | :ok | :children | :count | :child_info | :error,
+                                            child: actor_ref,
+                                            status: atom,
+                                            children: List[
+                                            {
+                                            id: atom,
+                                            agent_type: :worker | :supervisor,
+                                            child: actor_ref,
+                                            restart: :permanent | :temporary | :transient
+                                            },
+                                            mem(normal)
+                                            ],
+                                            count: int64,
+                                            child_info: {
+                                            id: atom,
+                                            agent_type: :worker | :supervisor,
+                                            child: actor_ref,
+                                            restart: :permanent | :temporary | :transient
+                                            },
+                                            error: atom
+                                            } <- call_supervisor(st.sup, { op: :get_child, id: :device_virtio_net } impl SupervisorMessage {});
+                                        _: atom <- kill_abnormal(got.child);
+                                        true
+                                    };
+                                    false -> cast_exit(0)
+                                };
+                                1
+                            };
+                            (:request, a: { sha: int64, spa: int64, tha: int64, tpa: int64 }) -> 0;
+                            (:rejected, why: atom) -> 0
+                        }
+                    };
+                    (:rejected, why: atom) -> 0
+                };
+                { dev: st.dev, mac: st.mac, sup: st.sup, round: st.round + replies }
+            };
+            (:link_down, why: atom) -> {
+                _: atom <- print("link down: ");
+                _: atom <- print_atom(why);
+                _: atom <- println("");
+                st
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+fn add_probe(sup: supervisor_ref, dev: actor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :arp_probe,
+                agent_type: :worker,
+                initial_state: { dev: dev, mac: 0, sup: sup, round: 0 },
+                behavior: probe,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+// The frontend first (the worker reports to it by name), then the device worker as a :device child.
+fn add_nic(sup: supervisor_ref) -> actor_ref {
+    sequence
+        front: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :virtio_net_front,
+                agent_type: :worker,
+                initial_state: device_virtio_net@front_idle(),
+                behavior: device_virtio_net@frontend,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {});
+        _: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :device_virtio_net,
+                agent_type: :worker,
+                initial_state: device_virtio_net@idle(),
+                behavior: device_virtio_net@worker,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :device, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure front.child
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(ArpSup, 0, :arp_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        nic: actor_ref <- add_nic(sup);
+        p: actor_ref <- add_probe(sup, nic);
+        _: boolean <- homa_nic@attach(nic, p, 0);
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[{
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            }, mem(normal)]()
+    produces
+        pure (flags, children)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    contains(report, "supervisor_acb:  0x0\n") and contains(report, "arp_sup")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure :ok
+    end
+}

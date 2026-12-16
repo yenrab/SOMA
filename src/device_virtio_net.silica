@@ -1,0 +1,743 @@
+// device_virtio_net: a frame device (homa_nic's contract) for a modern virtio-net function (virtio 1.2 §4.1 PCI
+// transport, §5.1 network device), on an OS-free PC (the x86_64-pc_uefi target). Silica only: the pack finds
+// the PCI functions, their BARs and a DMA area at start and publishes them in its descriptor page at 0x7000
+// (x86_64-pc_uefi/board/runtime/rt_uefi_device.S); this module reads that page, walks the function's virtio
+// capabilities in its configuration space, and drives the device with map_device, peek and poke.
+//
+// Two actors, both children of the application's supervisor, found by name:
+//   - frontend (flavor :plain, id :virtio_net_front): speaks homa_nic's messages to its owner and asks the
+//     device worker to poll every millisecond (the pack delivers no interrupts to Silica code);
+//   - worker (flavor :device, id :device_virtio_net): owns the device. :recover, the first message of every
+//     start (Supervisor, flavor :device), resets the device and brings it up; (:send, frame) queues a frame;
+//     :poll hands finished transmissions back as credits and received frames as :dev_rx. A crash restarts
+//     it, and its :recover resets the device from whatever state the crash left; the frontend then reports
+//     :link_down and :link_up again to its owner.
+// Add the frontend first: the worker reports to it by name. children/0 gives both child specs' fields.
+//
+// Rings (split virtqueues, §2.7), QSIZE entries each, in the DMA area (identity mapped, uncacheable):
+//     0x0000 receive descriptors   0x0100 receive available ring   0x0200 receive used ring
+//     0x1000 transmit descriptors  0x1100 transmit available ring  0x1200 transmit used ring
+//     0x10000 + 2048 * k receive buffer k     0x20000 + 2048 * k transmit buffer k
+// Every buffer starts with the 12-byte virtio_net_hdr (§5.1.6, VIRTIO_F_VERSION_1), all zero on transmit.
+//
+// Offsets of the common configuration (§4.1.4.3): device_feature_select 0x00 (32), device_feature 0x04 (32),
+// driver_feature_select 0x08 (32), driver_feature 0x0C (32), device_status 0x14 (8), queue_select 0x16 (16),
+// queue_size 0x18 (16), queue_enable 0x1C (16), queue_notify_off 0x1E (16), queue_desc 0x20 (64),
+// queue_driver 0x28 (64), queue_device 0x30 (64). Capabilities (§4.1.4): cap_vndr 9, cfg_type 1 common,
+// 2 notify (notify_off_multiplier at 16), 4 device; bar at 4, offset at 8.
+
+use DeviceDescription;
+use homa_bytes;
+use homa_eth;
+use homa_nic;
+
+export frontend/2;
+export worker/2;
+export idle/0;
+export front_idle/0;
+export front_id/0;
+export device_id/0;
+
+// ---- descriptions -------------------------------------------------------------------------------------------
+
+impl fn registers(device: (:vn_descriptor)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :magic, offset: 0x0, width: 32, access: :read_only },
+        { name: :ecam_lo, offset: 0x8, width: 32, access: :read_only },
+        { name: :ecam_hi, offset: 0xC, width: 32, access: :read_only },
+        { name: :functions, offset: 0x18, width: 32, access: :read_only },
+        { name: :dma_lo, offset: 0x1C, width: 32, access: :read_only },
+        { name: :dma_hi, offset: 0x20, width: 32, access: :read_only },
+        { name: :dma_size, offset: 0x24, width: 32, access: :read_only }
+    ]
+}
+
+impl fn registers(device: (:vn_function)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :bdf, offset: 0x0, width: 32, access: :read_only },
+        { name: :ids, offset: 0x4, width: 32, access: :read_only },
+        { name: :bar0_lo, offset: 0x10, width: 32, access: :read_only },
+        { name: :bar0_hi, offset: 0x14, width: 32, access: :read_only },
+        { name: :bar1_lo, offset: 0x18, width: 32, access: :read_only },
+        { name: :bar1_hi, offset: 0x1C, width: 32, access: :read_only },
+        { name: :bar2_lo, offset: 0x20, width: 32, access: :read_only },
+        { name: :bar2_hi, offset: 0x24, width: 32, access: :read_only },
+        { name: :bar3_lo, offset: 0x28, width: 32, access: :read_only },
+        { name: :bar3_hi, offset: 0x2C, width: 32, access: :read_only },
+        { name: :bar4_lo, offset: 0x30, width: 32, access: :read_only },
+        { name: :bar4_hi, offset: 0x34, width: 32, access: :read_only },
+        { name: :bar5_lo, offset: 0x38, width: 32, access: :read_only },
+        { name: :bar5_hi, offset: 0x3C, width: 32, access: :read_only }
+    ]
+}
+
+impl fn registers(device: (:vn_config)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :command, offset: 0x4, width: 16, access: :read_write },
+        { name: :cap_ptr, offset: 0x34, width: 8, access: :read_only }
+    ]
+}
+
+impl fn registers(device: (:vn_cap)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :vndr, offset: 0x0, width: 8, access: :read_only },
+        { name: :next, offset: 0x1, width: 8, access: :read_only },
+        { name: :cfg_type, offset: 0x3, width: 8, access: :read_only },
+        { name: :bar, offset: 0x4, width: 8, access: :read_only },
+        { name: :offset, offset: 0x8, width: 32, access: :read_only },
+        { name: :notify_mult, offset: 0x10, width: 32, access: :read_only }
+    ]
+}
+
+impl fn registers(device: (:vn_common)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :dfselect, offset: 0x00, width: 32, access: :read_write },
+        { name: :dfeature, offset: 0x04, width: 32, access: :read_only },
+        { name: :gfselect, offset: 0x08, width: 32, access: :read_write },
+        { name: :gfeature, offset: 0x0C, width: 32, access: :read_write },
+        { name: :status, offset: 0x14, width: 8, access: :read_write },
+        { name: :q_select, offset: 0x16, width: 16, access: :read_write },
+        { name: :q_size, offset: 0x18, width: 16, access: :read_write },
+        { name: :q_enable, offset: 0x1C, width: 16, access: :read_write },
+        { name: :q_notify_off, offset: 0x1E, width: 16, access: :read_only },
+        { name: :q_desc, offset: 0x20, width: 64, access: :read_write },
+        { name: :q_driver, offset: 0x28, width: 64, access: :read_write },
+        { name: :q_device, offset: 0x30, width: 64, access: :read_write }
+    ]
+}
+
+impl fn registers(device: (:vn_netcfg)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :m0, offset: 0x0, width: 8, access: :read_only },
+        { name: :m1, offset: 0x1, width: 8, access: :read_only },
+        { name: :m2, offset: 0x2, width: 8, access: :read_only },
+        { name: :m3, offset: 0x3, width: 8, access: :read_only },
+        { name: :m4, offset: 0x4, width: 8, access: :read_only },
+        { name: :m5, offset: 0x5, width: 8, access: :read_only }
+    ]
+}
+
+impl fn registers(device: (:vn_notify)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :queue, offset: 0x0, width: 16, access: :write_only }
+    ]
+}
+
+impl fn registers(device: (:vn_desc)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :addr, offset: 0x0, width: 64, access: :read_write },
+        { name: :len, offset: 0x8, width: 32, access: :read_write },
+        { name: :flags, offset: 0xC, width: 16, access: :read_write },
+        { name: :next, offset: 0xE, width: 16, access: :read_write }
+    ]
+}
+
+impl fn registers(device: (:vn_u16)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :v, offset: 0x0, width: 16, access: :read_write }
+    ]
+}
+
+impl fn registers(device: (:vn_u32)) -> List[{ name: atom, offset: uint64, width: uint64, access: atom }, mem(normal)] {
+    [
+        { name: :v, offset: 0x0, width: 32, access: :read_write }
+    ]
+}
+
+fn front_id() -> atom {
+    :virtio_net_front
+}
+
+fn device_id() -> atom {
+    :device_virtio_net
+}
+
+// ---- constants and layout -----------------------------------------------------------------------------------
+
+fn qsize() -> int64 {
+    16
+}
+
+fn buf_size() -> int64 {
+    2048
+}
+
+fn hdr_size() -> int64 {
+    12
+}
+
+fn ring_base(q: int64) -> int64 {
+    q * 0x1000
+}
+
+fn rx_buf(dma: int64, k: int64) -> int64 {
+    dma + 0x10000 + k * 2048
+}
+
+fn tx_buf(dma: int64, k: int64) -> int64 {
+    dma + 0x20000 + k * 2048
+}
+
+fn u(x: int64) -> uint64 {
+    to_uint64(x)
+}
+
+fn row_base(i: int64) -> int64 {
+    28736 + i * 64
+}
+
+// ---- small register helpers ---------------------------------------------------------------------------------
+
+fn rd16(addr: int64) -> int64 {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_u16)) <- map_device((:vn_u16), u(addr));
+        v: uint16 <- peek(w, :v) impl Register16 {};
+        r: int64 <- to_int64(v)
+    produces
+        pure r
+    end
+}
+
+fn wr16(addr: int64, value: int64) -> atom {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_u16)) <- map_device((:vn_u16), u(addr));
+        v: uint16 <- to_uint16(value);
+        r: atom <- poke(w, :v, v impl Register16 {})
+    produces
+        pure r
+    end
+}
+
+fn rd32(addr: int64) -> int64 {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_u32)) <- map_device((:vn_u32), u(addr));
+        v: uint32 <- peek(w, :v) impl Register32 {};
+        r: int64 <- to_int64(v)
+    produces
+        pure r
+    end
+}
+
+fn wr32(addr: int64, value: int64) -> atom {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_u32)) <- map_device((:vn_u32), u(addr));
+        v: uint32 <- to_uint32(value);
+        r: atom <- poke(w, :v, v impl Register32 {})
+    produces
+        pure r
+    end
+}
+
+fn set_desc(at: int64, addr: int64, len: int64, flags: int64) -> atom {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_desc)) <- map_device((:vn_desc), u(at));
+        a: uint64 <- u(addr);
+        l: uint32 <- to_uint32(len);
+        f: uint16 <- to_uint16(flags);
+        z: uint16 <- to_uint16(0);
+        _: atom <- poke(w, :addr, a impl Register64 {});
+        _: atom <- poke(w, :len, l impl Register32 {});
+        _: atom <- poke(w, :flags, f impl Register16 {});
+        r: atom <- poke(w, :next, z impl Register16 {})
+    produces
+        pure r
+    end
+}
+
+// ---- discovery ----------------------------------------------------------------------------------------------
+
+fn find_function(i: int64, n: int64) -> int64 {
+    sequence proc[register_rwr]
+        found: int64 <- case i >= n of {
+            true -> -1;
+            false -> {
+                row: device_window(L, (:vn_function)) <- map_device((:vn_function), u(row_base(i)));
+                ids: uint32 <- peek(row, :ids) impl Register32 {};
+                case ids == 0x10411AF4 of {
+                    true -> i;
+                    false -> find_function(i + 1, n)
+                }
+            }
+        }
+    produces
+        pure found
+    end
+}
+
+fn join64(lo: uint32, hi: uint32) -> int64 {
+    l: int64 <- to_int64(lo);
+    h: int64 <- to_int64(hi);
+    h * 4294967296 + l
+}
+
+fn bar_base(i: int64, b: int64) -> int64 {
+    sequence proc[register_rwr]
+        row: device_window(L, (:vn_function)) <- map_device((:vn_function), u(row_base(i)));
+        base: int64 <- case b of {
+            0 -> {
+                lo: uint32 <- peek(row, :bar0_lo) impl Register32 {};
+                hi: uint32 <- peek(row, :bar0_hi) impl Register32 {};
+                join64(lo, hi)
+            };
+            1 -> {
+                lo: uint32 <- peek(row, :bar1_lo) impl Register32 {};
+                hi: uint32 <- peek(row, :bar1_hi) impl Register32 {};
+                join64(lo, hi)
+            };
+            2 -> {
+                lo: uint32 <- peek(row, :bar2_lo) impl Register32 {};
+                hi: uint32 <- peek(row, :bar2_hi) impl Register32 {};
+                join64(lo, hi)
+            };
+            3 -> {
+                lo: uint32 <- peek(row, :bar3_lo) impl Register32 {};
+                hi: uint32 <- peek(row, :bar3_hi) impl Register32 {};
+                join64(lo, hi)
+            };
+            4 -> {
+                lo: uint32 <- peek(row, :bar4_lo) impl Register32 {};
+                hi: uint32 <- peek(row, :bar4_hi) impl Register32 {};
+                join64(lo, hi)
+            };
+            5 -> {
+                lo: uint32 <- peek(row, :bar5_lo) impl Register32 {};
+                hi: uint32 <- peek(row, :bar5_hi) impl Register32 {};
+                join64(lo, hi)
+            };
+            _: int64 -> 0
+        }
+    produces
+        pure base
+    end
+}
+
+// The virtio capabilities from config space offset p on: the common, notify and device configuration addresses
+// and the notify multiplier.
+fn walk_caps(cfg: int64, i: int64, p: int64, acc: { common: int64, notify: int64, mult: int64, devcfg: int64 }) -> { common: int64, notify: int64, mult: int64, devcfg: int64 } {
+    sequence proc[register_rwr]
+        out: { common: int64, notify: int64, mult: int64, devcfg: int64 } <- case p == 0 of {
+            true -> acc;
+            false -> {
+                c: device_window(L, (:vn_cap)) <- map_device((:vn_cap), u(cfg + p));
+                vndr: uint8 <- peek(c, :vndr) impl Register8 {};
+                next8: uint8 <- peek(c, :next) impl Register8 {};
+                type8: uint8 <- peek(c, :cfg_type) impl Register8 {};
+                bar8: uint8 <- peek(c, :bar) impl Register8 {};
+                off32: uint32 <- peek(c, :offset) impl Register32 {};
+                mult32: uint32 <- peek(c, :notify_mult) impl Register32 {};
+                next: int64 <- to_int64(next8);
+                kind: int64 <- to_int64(type8);
+                bar: int64 <- to_int64(bar8);
+                off: int64 <- to_int64(off32);
+                mult: int64 <- to_int64(mult32);
+                at: int64 <- bar_base(i, bar) + off;
+                updated: { common: int64, notify: int64, mult: int64, devcfg: int64 } <- case vndr == 9 of {
+                    false -> acc;
+                    true -> case kind of {
+                        1 -> { common: at, notify: acc.notify, mult: acc.mult, devcfg: acc.devcfg };
+                        2 -> { common: acc.common, notify: at, mult: mult, devcfg: acc.devcfg };
+                        4 -> { common: acc.common, notify: acc.notify, mult: acc.mult, devcfg: at };
+                        _: int64 -> acc
+                    }
+                };
+                walk_caps(cfg, i, next, updated)
+            }
+        }
+    produces
+        pure out
+    end
+}
+
+// ---- bring-up -----------------------------------------------------------------------------------------------
+
+fn set_status(common: int64, s: int64) -> atom {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_common)) <- map_device((:vn_common), u(common));
+        v: uint8 <- to_uint8(s);
+        r: atom <- poke(w, :status, v impl Register8 {})
+    produces
+        pure r
+    end
+}
+
+fn status(common: int64) -> int64 {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_common)) <- map_device((:vn_common), u(common));
+        v: uint8 <- peek(w, :status) impl Register8 {};
+        r: int64 <- to_int64(v)
+    produces
+        pure r
+    end
+}
+
+fn wait_reset(common: int64, tries: int64) -> boolean {
+    sequence proc[register_rwr]
+        ok: boolean <- case status(common) == 0 of {
+            true -> true;
+            false -> case tries <= 0 of {
+                true -> false;
+                false -> wait_reset(common, tries - 1)
+            }
+        }
+    produces
+        pure ok
+    end
+}
+
+// Features: VIRTIO_NET_F_MAC (bit 5) if the device offers it, and VIRTIO_F_VERSION_1 (bit 32), which a modern
+// device must offer. Answers whether FEATURES_OK stuck.
+fn negotiate(common: int64) -> boolean {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_common)) <- map_device((:vn_common), u(common));
+        zero: uint32 <- to_uint32(0);
+        one: uint32 <- to_uint32(1);
+        _: atom <- poke(w, :dfselect, zero impl Register32 {});
+        lo: uint32 <- peek(w, :dfeature) impl Register32 {};
+        _: atom <- poke(w, :dfselect, one impl Register32 {});
+        hi: uint32 <- peek(w, :dfeature) impl Register32 {};
+        mac_bit: uint32 <- to_uint32(32);
+        want_lo: uint32 <- lo band mac_bit;
+        _: atom <- poke(w, :gfselect, zero impl Register32 {});
+        _: atom <- poke(w, :gfeature, want_lo impl Register32 {});
+        _: atom <- poke(w, :gfselect, one impl Register32 {});
+        _: atom <- poke(w, :gfeature, one impl Register32 {});
+        _: atom <- set_status(common, 11);
+        s: int64 <- status(common);
+        has_v1: boolean <- (hi band one) == one
+    produces
+        pure has_v1 and (s / 8) % 2 == 1
+    end
+}
+
+// Queue q: QSIZE entries at ring_base(q) in the DMA area; answers its notify address.
+fn setup_queue(common: int64, dma: int64, q: int64, notify: int64, mult: int64) -> int64 {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_common)) <- map_device((:vn_common), u(common));
+        sel: uint16 <- to_uint16(q);
+        size: uint16 <- to_uint16(qsize());
+        _: atom <- poke(w, :q_select, sel impl Register16 {});
+        _: atom <- poke(w, :q_size, size impl Register16 {});
+        d: uint64 <- u(dma + ring_base(q));
+        a: uint64 <- u(dma + ring_base(q) + 0x100);
+        used: uint64 <- u(dma + ring_base(q) + 0x200);
+        _: atom <- poke(w, :q_desc, d impl Register64 {});
+        _: atom <- poke(w, :q_driver, a impl Register64 {});
+        _: atom <- poke(w, :q_device, used impl Register64 {});
+        off16: uint16 <- peek(w, :q_notify_off) impl Register16 {};
+        off: int64 <- to_int64(off16);
+        en: uint16 <- to_uint16(1);
+        _: atom <- poke(w, :q_enable, en impl Register16 {})
+    produces
+        pure notify + off * mult
+    end
+}
+
+// Receive descriptors k..QSIZE-1: buffer k, device-writable; the available ring offers them all.
+fn post_rx(dma: int64, k: int64) -> atom {
+    sequence proc[register_rwr]
+        r: atom <- case k >= qsize() of {
+            true -> :ok;
+            false -> {
+                _: atom <- set_desc(dma + ring_base(0) + k * 16, rx_buf(dma, k), buf_size(), 2);
+                _: atom <- wr16(dma + ring_base(0) + 0x100 + 4 + k * 2, k);
+                post_rx(dma, k + 1)
+            }
+        }
+    produces
+        pure r
+    end
+}
+
+fn read_mac(devcfg: int64) -> int64 {
+    sequence proc[register_rwr]
+        w: device_window(L, (:vn_netcfg)) <- map_device((:vn_netcfg), u(devcfg));
+        a8: uint8 <- peek(w, :m0) impl Register8 {};
+        b8: uint8 <- peek(w, :m1) impl Register8 {};
+        c8: uint8 <- peek(w, :m2) impl Register8 {};
+        d8: uint8 <- peek(w, :m3) impl Register8 {};
+        e8: uint8 <- peek(w, :m4) impl Register8 {};
+        f8: uint8 <- peek(w, :m5) impl Register8 {};
+        a: int64 <- to_int64(a8);
+        b: int64 <- to_int64(b8);
+        c: int64 <- to_int64(c8);
+        d: int64 <- to_int64(d8);
+        e: int64 <- to_int64(e8);
+        f: int64 <- to_int64(f8)
+    produces
+        pure homa_eth@mac(a, b, c, d, e, f)
+    end
+}
+
+// ---- frames in DMA memory -----------------------------------------------------------------------------------
+
+// The 4 bytes of s at i as a little-endian word (0 past the end).
+fn word_at(s: string, i: int64) -> int64 {
+    n: int64 <- length_bytes(s);
+    b0: int64 <- case i < n of { true -> homa_bytes@at(s, i); false -> 0 };
+    b1: int64 <- case i + 1 < n of { true -> homa_bytes@at(s, i + 1); false -> 0 };
+    b2: int64 <- case i + 2 < n of { true -> homa_bytes@at(s, i + 2); false -> 0 };
+    b3: int64 <- case i + 3 < n of { true -> homa_bytes@at(s, i + 3); false -> 0 };
+    b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+fn write_bytes(at: int64, s: string, i: int64) -> atom {
+    sequence proc[register_rwr]
+        r: atom <- case i >= length_bytes(s) of {
+            true -> :ok;
+            false -> {
+                _: atom <- wr32(at + i, word_at(s, i));
+                write_bytes(at, s, i + 4)
+            }
+        }
+    produces
+        pure r
+    end
+}
+
+fn read_bytes(at: int64, i: int64, n: int64, acc: string) -> string {
+    sequence proc[register_rwr]
+        r: string <- case i >= n of {
+            true -> homa_bytes@slice(acc, 0, n);
+            false -> read_bytes(at, i + 4, n, concat(acc, homa_bytes@le32(rd32(at + i))))
+        }
+    produces
+        pure r
+    end
+}
+
+// ---- the device worker --------------------------------------------------------------------------------------
+
+fn idle() -> { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } {
+    { ready: false, front: actor_ref_of_word(0), common: 0, notify_rx: 0, notify_tx: 0, dma: 0, rx_seen: 0, rx_avail: 0, tx_avail: 0, tx_seen: 0 }
+}
+
+fn bring_up() -> { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } {
+    sequence proc[register_rwr, concurrency]
+        d: device_window(L, (:vn_descriptor)) <- map_device((:vn_descriptor), 0x7000);
+        n32: uint32 <- peek(d, :functions) impl Register32 {};
+        n: int64 <- to_int64(n32);
+        ecam_lo: uint32 <- peek(d, :ecam_lo) impl Register32 {};
+        ecam_hi: uint32 <- peek(d, :ecam_hi) impl Register32 {};
+        dma_lo: uint32 <- peek(d, :dma_lo) impl Register32 {};
+        dma_hi: uint32 <- peek(d, :dma_hi) impl Register32 {};
+        ecam: int64 <- join64(ecam_lo, ecam_hi);
+        dma: int64 <- join64(dma_lo, dma_hi);
+        i: int64 <- find_function(0, n);
+        st: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } <- case i < 0 or ecam == 0 or dma == 0 of {
+            true -> {
+                _: boolean <- cast_registered(front_id(), (:dev_failed, :no_device) impl ActorMessage {});
+                idle()
+            };
+            false -> {
+                row: device_window(L, (:vn_function)) <- map_device((:vn_function), u(row_base(i)));
+                bdf32: uint32 <- peek(row, :bdf) impl Register32 {};
+                bdf: int64 <- to_int64(bdf32);
+                cfg: int64 <- ecam + bdf * 4096;
+                c: device_window(L, (:vn_config)) <- map_device((:vn_config), u(cfg));
+                cmd: uint16 <- peek(c, :command) impl Register16 {};
+                six: uint16 <- to_uint16(6);
+                on: uint16 <- cmd bor six;
+                _: atom <- poke(c, :command, on impl Register16 {});
+                p8: uint8 <- peek(c, :cap_ptr) impl Register8 {};
+                p: int64 <- to_int64(p8);
+                caps: { common: int64, notify: int64, mult: int64, devcfg: int64 } <- walk_caps(cfg, i, p, { common: 0, notify: 0, mult: 0, devcfg: 0 });
+                _: atom <- set_status(caps.common, 0);
+                reset: boolean <- wait_reset(caps.common, 1000);
+                _: atom <- set_status(caps.common, 1);
+                _: atom <- set_status(caps.common, 3);
+                feat: boolean <- negotiate(caps.common);
+                case caps.common == 0 or caps.notify == 0 or reset == false or feat == false of {
+                    true -> {
+                        _: atom <- set_status(caps.common, 128);
+                        _: boolean <- cast_registered(front_id(), (:dev_failed, :setup_refused) impl ActorMessage {});
+                        idle()
+                    };
+                    false -> {
+                        nrx: int64 <- setup_queue(caps.common, dma, 0, caps.notify, caps.mult);
+                        ntx: int64 <- setup_queue(caps.common, dma, 1, caps.notify, caps.mult);
+                        _: atom <- post_rx(dma, 0);
+                        _: atom <- wr16(dma + ring_base(0) + 0x100 + 2, qsize());
+                        _: atom <- set_status(caps.common, 15);
+                        _: atom <- wr16(nrx, 0);
+                        mac: int64 <- read_mac(caps.devcfg);
+                        _: boolean <- cast_registered(front_id(), (:dev_up, mac) impl ActorMessage {});
+                        _: boolean <- cast_registered(front_id(), (:dev_credit, qsize()) impl ActorMessage {});
+                        { ready: true, front: actor_ref_of_word(0), common: caps.common, notify_rx: nrx, notify_tx: ntx, dma: dma, rx_seen: 0, rx_avail: qsize(), tx_avail: 0, tx_seen: 0 }
+                    }
+                }
+            }
+        }
+    produces
+        pure st
+    end
+}
+
+fn send_frame(st: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 }, frame: string) -> { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } {
+    sequence proc[register_rwr]
+        slot: int64 <- st.tx_avail % qsize();
+        buf: int64 <- tx_buf(st.dma, slot);
+        packet: string <- concat(homa_bytes@zeros(hdr_size()), frame);
+        _: atom <- write_bytes(buf, packet, 0);
+        _: atom <- set_desc(st.dma + ring_base(1) + slot * 16, buf, length_bytes(packet), 0);
+        _: atom <- wr16(st.dma + ring_base(1) + 0x100 + 4 + slot * 2, slot);
+        next: int64 <- (st.tx_avail + 1) % 65536;
+        _: atom <- wr16(st.dma + ring_base(1) + 0x100 + 2, next);
+        _: atom <- wr16(st.notify_tx, 1)
+    produces
+        pure { ready: st.ready, front: st.front, common: st.common, notify_rx: st.notify_rx, notify_tx: st.notify_tx, dma: st.dma, rx_seen: st.rx_seen, rx_avail: st.rx_avail, tx_avail: next, tx_seen: st.tx_seen }
+    end
+}
+
+// Received frames from used index seen up to idx: each to the frontend, its buffer offered again.
+fn drain_rx(st: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 }, idx: int64) -> { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } {
+    sequence proc[register_rwr, concurrency]
+        out: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } <- case st.rx_seen == idx of {
+            true -> st;
+            false -> {
+                elem: int64 <- st.dma + ring_base(0) + 0x200 + 4 + (st.rx_seen % qsize()) * 8;
+                id: int64 <- rd32(elem);
+                len: int64 <- rd32(elem + 4);
+                frame: string <- case len > hdr_size() of {
+                    true -> read_bytes(rx_buf(st.dma, id) + hdr_size(), 0, len - hdr_size(), "");
+                    false -> ""
+                };
+                _: boolean <- case length_bytes(frame) > 0 of {
+                    true -> cast_registered(front_id(), (:dev_rx, frame) impl ActorMessage {});
+                    false -> true
+                };
+                _: atom <- wr16(st.dma + ring_base(0) + 0x100 + 4 + (st.rx_avail % qsize()) * 2, id);
+                avail: int64 <- (st.rx_avail + 1) % 65536;
+                _: atom <- wr16(st.dma + ring_base(0) + 0x100 + 2, avail);
+                seen: int64 <- (st.rx_seen + 1) % 65536;
+                drain_rx({ ready: st.ready, front: st.front, common: st.common, notify_rx: st.notify_rx, notify_tx: st.notify_tx, dma: st.dma, rx_seen: seen, rx_avail: avail, tx_avail: st.tx_avail, tx_seen: st.tx_seen }, idx)
+            }
+        }
+    produces
+        pure out
+    end
+}
+
+fn poll(st: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 }) -> { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } {
+    sequence proc[register_rwr, concurrency]
+        tx_idx: int64 <- rd16(st.dma + ring_base(1) + 0x200 + 2);
+        done: int64 <- (tx_idx - st.tx_seen + 65536) % 65536;
+        _: boolean <- case done > 0 of {
+            true -> cast_registered(front_id(), (:dev_credit, done) impl ActorMessage {});
+            false -> true
+        };
+        rx_idx: int64 <- rd16(st.dma + ring_base(0) + 0x200 + 2);
+        after: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } <- drain_rx({ ready: st.ready, front: st.front, common: st.common, notify_rx: st.notify_rx, notify_tx: st.notify_tx, dma: st.dma, rx_seen: st.rx_seen, rx_avail: st.rx_avail, tx_avail: st.tx_avail, tx_seen: tx_idx }, rx_idx);
+        _: atom <- case after.rx_avail == st.rx_avail of {
+            true -> :ok;
+            false -> wr16(st.notify_rx, 0)
+        }
+    produces
+        pure after
+    end
+}
+
+fn worker(msg: :recover | (:send, string) | :poll, st: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 }) -> (:no_reply, { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 }) {
+    sequence proc[register_rwr, concurrency]
+        next: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } <- case msg of {
+            :recover -> {
+                // every start: reset and set up the card, then tell the frontend where to send frames
+                up: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } <- bring_up();
+                _: boolean <- case up.ready of {
+                    true -> {
+                        _: boolean <- cast_registered(front_id(), (:dev_ref, self()) impl ActorMessage {});
+                        _: timer_ref <- send_after(1, self(), :poll impl ActorMessage {});
+                        true
+                    };
+                    false -> false
+                };
+                up
+            };
+            (:send, frame: string) -> case st.ready of {
+                true -> send_frame(st, frame);
+                false -> st
+            };
+            :poll -> case st.ready of {
+                true -> {
+                    after: { ready: boolean, front: actor_ref, common: int64, notify_rx: int64, notify_tx: int64, dma: int64, rx_seen: int64, rx_avail: int64, tx_avail: int64, tx_seen: int64 } <- poll(st);
+                    _: timer_ref <- send_after(1, self(), :poll impl ActorMessage {});
+                    after
+                };
+                false -> st
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+// ---- the frontend -------------------------------------------------------------------------------------------
+
+fn front_idle() -> { attached: boolean, owner: actor_ref, up: boolean, mac: int64, credit: int64, dev: actor_ref, has_dev: boolean } {
+    { attached: false, owner: actor_ref_of_word(0), up: false, mac: 0, credit: 0, dev: actor_ref_of_word(0), has_dev: false }
+}
+
+fn frontend(msg: (:attach, actor_ref, int64) | (:tx, string, actor_ref) | (:dev_ref, actor_ref) | (:dev_up, int64) | (:dev_rx, string) | (:dev_credit, int64) | (:dev_failed, atom), st: { attached: boolean, owner: actor_ref, up: boolean, mac: int64, credit: int64, dev: actor_ref, has_dev: boolean }) -> (:no_reply, { attached: boolean, owner: actor_ref, up: boolean, mac: int64, credit: int64, dev: actor_ref, has_dev: boolean }) {
+    sequence proc[concurrency]
+        next: { attached: boolean, owner: actor_ref, up: boolean, mac: int64, credit: int64, dev: actor_ref, has_dev: boolean } <- case msg of {
+            (:attach, owner: actor_ref, mac: int64) -> case st.attached of {
+                true -> st;
+                false -> {
+                    _: boolean <- case st.up of {
+                        true -> homa_nic@link_up(owner, st.mac, homa_eth@max_payload());
+                        false -> true
+                    };
+                    _: boolean <- case st.credit > 0 of {
+                        true -> homa_nic@tx_credit(owner, st.credit);
+                        false -> true
+                    };
+                    { attached: true, owner: owner, up: st.up, mac: st.mac, credit: 0, dev: st.dev, has_dev: st.has_dev }
+                }
+            };
+            (:tx, frame: string, from: actor_ref) -> {
+                // through the worker's own reference: while it restarts, the cast returns false and the
+                // frame is dropped (Homa resends); a cast by name would end the frontend instead
+                _: boolean <- case st.has_dev of {
+                    true -> cast(st.dev, (:send, frame) impl ActorMessage {});
+                    false -> false
+                };
+                st
+            };
+            (:dev_ref, dev: actor_ref) -> { attached: st.attached, owner: st.owner, up: st.up, mac: st.mac, credit: st.credit, dev: dev, has_dev: true };
+            (:dev_up, mac: int64) -> case st.attached of {
+                false -> { attached: false, owner: st.owner, up: true, mac: mac, credit: 0, dev: st.dev, has_dev: st.has_dev };
+                true -> {
+                    // a restarted worker: the owner's credits and the device's queues start again
+                    _: boolean <- case st.up of {
+                        true -> homa_nic@link_down(st.owner, :device_restarted);
+                        false -> true
+                    };
+                    _: boolean <- homa_nic@link_up(st.owner, mac, homa_eth@max_payload());
+                    { attached: true, owner: st.owner, up: true, mac: mac, credit: 0, dev: st.dev, has_dev: st.has_dev }
+                }
+            };
+            (:dev_rx, frame: string) -> {
+                _: boolean <- case st.attached of {
+                    true -> homa_nic@deliver(st.owner, frame);
+                    false -> true
+                };
+                st
+            };
+            (:dev_credit, n: int64) -> case st.attached of {
+                true -> {
+                    _: boolean <- homa_nic@tx_credit(st.owner, n);
+                    st
+                };
+                false -> { attached: false, owner: st.owner, up: st.up, mac: st.mac, credit: st.credit + n, dev: st.dev, has_dev: st.has_dev }
+            };
+            (:dev_failed, why: atom) -> {
+                _: boolean <- case st.attached of {
+                    true -> homa_nic@link_down(st.owner, why);
+                    false -> true
+                };
+                { attached: st.attached, owner: st.owner, up: false, mac: st.mac, credit: st.credit, dev: st.dev, has_dev: st.has_dev }
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
