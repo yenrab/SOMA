@@ -8,13 +8,172 @@ HOMA implementation of Silica x86-64 raw (no OS). The Silica extension is named 
 > - **[Cryptography](contract/cryptography.md)**: every algorithm, protocol, key and certificate.
 > - **[Cryptographic bill of materials (CBOM)](contract/cbom.cdx.json)**: the same facts in machine-readable form (CycloneDX 1.6).
 
-[Homa](https://arxiv.org/abs/1803.09615), the receiver-driven datacenter RPC transport of Montazeri,
-Li, Alizadeh and Ousterhout, written in Silica. It runs directly on IPv4 as protocol 146, with the
-wire format of the [Linux implementation](https://github.com/PlatformLab/HomaModule), and is meant
-for Silica programs that own their machine, with no operating system between Homa and the network
-card. There is no C code in it.
+## Purpose
 
-This release has the layers that do not depend on hardware:
+SOMA is an experiment, and a first approach to running Silica **raw on x86-64 hardware**: a Silica
+program that boots as a UEFI application and owns the whole machine, with no operating system under
+it. It is the first program for the `x86_64-pc_uefi` compiler target, built in the
+[silica-for-homa](https://github.com/yenrab/silica-for-homa) fork of the Silica compiler.
+
+A Silica implementation of Homa was chosen because it is a good indicator of how hard that is. To
+carry Homa, a raw program must:
+
+- find and drive a network card itself, from PCI discovery to DMA rings;
+- answer ARP and build IPv4 packets with no network stack beneath it;
+- interoperate, byte for byte and timing rule for timing rule, with an independent and mature
+  implementation: the Linux kernel's;
+- keep many actors (the driver, the transport, the applications) working at once.
+
+The measure of success is a SOMA program running raw in a virtual machine that talks Homa correctly
+with Linux's own Homa.
+
+## Homa
+
+[Homa](https://arxiv.org/abs/1803.09615) is a transport protocol for datacenter networks, designed by
+Behnam Montazeri, Yilong Li, Mohammad Alizadeh and John Ousterhout at Stanford. It is built for
+remote procedure calls, where most messages are short and latency matters more than anything else.
+Where TCP is a byte stream driven by the sender, Homa is message based and driven by the receiver:
+
+- A sender transmits the first part of a message (about one round trip's worth of bytes) at once,
+  without waiting.
+- The receiver grants the rest, choosing which messages to grant by Shortest Remaining Processing
+  Time, so short messages finish first, and it allows a few to proceed at once (overcommitment).
+- Packets carry priorities that switches honour, so short messages pass long ones in the queues.
+- There are no connections; each RPC is a request message and a response message.
+
+Its stated purpose is low tail latency for short messages under heavy load, where TCP's queueing
+delays dominate. Homa runs directly on IP (protocol 146), not over UDP or TCP.
+
+Published work:
+
+- B. Montazeri, Y. Li, M. Alizadeh, J. Ousterhout, "Homa: A Receiver-Driven Low-Latency Transport
+  Protocol Using Network Priorities", ACM SIGCOMM 2018.
+  [arXiv:1803.09615](https://arxiv.org/abs/1803.09615) ·
+  [ACM Digital Library](https://dl.acm.org/doi/10.1145/3230543.3230564)
+- J. Ousterhout, "A Linux Kernel Implementation of the Homa Transport Protocol", USENIX ATC 2021.
+  [USENIX](https://www.usenix.org/conference/atc21/presentation/ousterhout)
+- J. Ousterhout, "It's Time to Replace TCP in the Datacenter", 2022.
+  [arXiv:2210.00714](https://arxiv.org/abs/2210.00714)
+- The Linux implementation: [PlatformLab/HomaModule](https://github.com/PlatformLab/HomaModule).
+
+SOMA implements Homa in Silica, with the wire format of the Linux implementation. There is no C
+code in it and it uses no FFI: the network card is reached only through Silica's device prims
+(`map_device`, `peek`, `poke`) inside a supervised `:device` actor.
+
+## The experiment
+
+```
+ nix (Ubuntu 24.04.3, AMD Ryzen 5 PRO 3400G)
+ ├─ QEMU/KVM virtual machine: SOMA, raw          ├─ LXD virtual machine "homa"
+ │   x86_64-pc_uefi UEFI application             │   Ubuntu 24.04.5, kernel 7.0.0-44
+ │   virtio-net card, MAC 52:54:00:5a:00:01       │   HomaModule (the Linux kernel's Homa)
+ │   10.195.214.250                              │   HomaModule util/server, util/homa_test
+ │        │ tap silica0                           │   10.195.214.165
+ └────────┴──────────── bridge lxdbr0 (10.195.214.1/24) ────────┘
+```
+
+Two programs run raw in QEMU (both in [`raw_vm/`](raw_vm)), and each is checked against Linux:
+
+| Test | SOMA side (raw, in QEMU) | Linux side (in the LXD VM `homa`) | Result (2026-12-16) |
+|------|--------------------------|-----------------------------------|---------------------|
+| [`device_homa_linux`](raw_vm/device_homa_linux) | Homa client: a 100-byte call, then a 100000-byte call | HomaModule's `util/server` on port 4000 | Both responses whole; exit 0 |
+| [`device_homa_linux_server`](raw_vm/device_homa_linux_server) | Homa server: echoes each request on port 4000 | HomaModule's `util/homa_test` `rtt`: 30 calls of 100 bytes, then 30 of 100000 (10 warm-up calls in each) | All 60 answered, no errors from `homa_test` |
+| [`device_vnet_arp`](raw_vm/device_vnet_arp) | The driver alone, killed and restarted by its supervisor | QEMU's user network | ARP answered before and after the restart |
+
+Captures taken in the `homa` VM show ARP, then DATA, GRANT, RESEND, BUSY, CUTOFFS, NEED_ACK and ACK
+packets exchanged between the two implementations, in both directions.
+
+Timing, from `homa_test` (mean round trip): 1.4 ms for 100 bytes and about 120 ms for 100000 bytes.
+These figures are early. They were taken while nix was also running other work, and before two
+fixes to the raw runtime: idle cores used to spin rather than halt, and the driver polls the card
+every millisecond instead of taking its interrupts.
+
+[`raw_vm/run_with_linux_client.sh`](raw_vm/run_with_linux_client.sh) starts the raw VM, waits for
+it to say `serving`, runs `homa_test` from the `homa` VM and reports its errors and timings.
+
+### QEMU and its host software
+
+The raw VM runs on nix, under these packages from Ubuntu 24.04:
+
+| Component | Version | Use |
+|-----------|---------|-----|
+| QEMU (`qemu-system-x86`, `qemu-system-common`) | 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20) | The virtual machine |
+| KVM (`kvm`, `kvm_amd` kernel modules) | in kernel 6.8.0-88 | Hardware virtualization; user `lee` is in group `kvm` |
+| OVMF (`ovmf`) | 2024.02-2ubuntu0.10 | The UEFI firmware; `OVMF_CODE_4M.fd` and a copy of `OVMF_VARS_4M.fd`, without Secure Boot |
+| clang | 18.1.3 | Assembles the compiler's output and the pack's runtime (used only as an assembler) |
+| GNU binutils (`ld`, `objcopy`) | 2.42 | Links the image with `-nostdlib` and turns it into a PE32+ UEFI application |
+| tcpdump | 4.99.4 | Packet captures |
+
+The QEMU command (`board/tools/run_in_qemu.sh` of the fork's `x86_64-pc_uefi` pack):
+
+```bash
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -m 512 -smp 2 \
+  -display none -serial stdio -serial file:<stderr file> -monitor none -no-reboot \
+  -netdev tap,id=n0,ifname=silica0,script=no,downscript=no \
+  -device virtio-net-pci,disable-legacy=on,netdev=n0,mac=52:54:00:5a:00:01,romfile= \
+  -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
+  -drive if=pflash,format=raw,file=<copy of OVMF_VARS_4M.fd> \
+  -drive format=raw,file=fat:rw:<folder holding EFI/BOOT/BOOTX64.EFI> \
+  -device isa-debug-exit,iobase=0xf4,iosize=0x04
+```
+
+- Machine `q35` (PCI Express), with the host's CPU model passed through and 2 virtual cores.
+- The network card is a **modern-only virtio-net** (virtio 1.2 PCI transport, `disable-legacy=on`),
+  with no option ROM. SOMA's driver ([`src/device_virtio_net.silica`](src/device_virtio_net.silica))
+  is written against it.
+- The program boots as `EFI/BOOT/BOOTX64.EFI` from a virtual FAT disk.
+- COM1 is the program's standard output and COM2 its standard error.
+- The `isa-debug-exit` device lets the program end QEMU with its exit status.
+- The tap device `silica0` is joined to the bridge `lxdbr0`, the same Ethernet segment as the `homa`
+  VM. It was created by root:
+
+  ```bash
+  sudo ip tuntap add dev silica0 mode tap user lee
+  sudo ip link set silica0 master lxdbr0 up
+  ```
+
+The raw image is built by the fork's compiler, `compiler/build/x86_64-pc_uefi/silica-compiler` (fork
+branch `x86_64-pc_uefi-target-sheet`), and the pack's `board/tools/build_image.sh`. The pack's
+runtime is x86-64 assembly: it provides the processor setup, the page tables, the scheduler for
+every core, the device windows and the few C-library and system calls the Silica runtime expects.
+No C library, C startup code or C source goes into the image.
+
+### The Linux host, and where the Homa tools run
+
+**nix**, the QEMU host, runs **Ubuntu 24.04.3 LTS** with kernel **6.8.0-88-generic**, headless. It
+runs both virtual machines; nothing Homa-related runs on nix itself.
+
+The Linux side of every test runs in **`homa`**, an **LXD 5.21.11 LTS** virtual machine (not a
+container, because Homa is a kernel module) on the same host:
+
+| | |
+|---|---|
+| Image | Ubuntu 24.04 LTS amd64 (release 20261213); now Ubuntu 24.04.5 LTS |
+| Kernel | 7.0.0-44-generic (the Ubuntu hardware-enablement kernel) |
+| Resources | 4 virtual CPUs, 4 GiB of memory; Secure Boot off, so the unsigned module loads |
+| Network | `enp5s0`, 10.195.214.165/24 on `lxdbr0`, MAC 00:16:3e:13:ff:c8 |
+| Homa | [HomaModule](https://github.com/PlatformLab/HomaModule) at commit `10762bb` (2026-12-11), built with gcc 13.3.0 and loaded as the `homa` kernel module. One local change in `homa_plumbing.c` (3 lines) fixes a version check in `recvmsg` for the 7.0 kernel |
+| Test tools | HomaModule's own `util/server` (answers each request with as many bytes as the request's second 32-bit word asks for) and `util/homa_test` (its `rtt` test sends requests of a given length and checks each response's length), in `/root/HomaModule/util` |
+
+The tools are driven from nix with `lxc exec homa -- ...`. They are Linux's own programs, unchanged,
+written in C and C++ by the Homa authors. SOMA's code exists only in the raw VM.
+
+### Hardware
+
+| | |
+|---|---|
+| Computer | HP EliteDesk 705 G5 SFF (board 8617, BIOS R06 Ver. 02.20.00) |
+| Processor | AMD Ryzen 5 PRO 3400G with Radeon Vega Graphics: 1 socket, 4 cores, 8 threads, 1.4 to 3.7 GHz; AMD-V (SVM) virtualization; invariant TSC (`constant_tsc`, `nonstop_tsc`), which the raw runtime uses as its clock |
+| Caches | L1 data 128 KiB (4 × 32 KiB), L2 2 MiB (4 × 512 KiB), L3 4 MiB |
+| Memory | 13 GiB visible to Linux, with 8 GiB of swap |
+| Storage | KIOXIA KXG60ZNV512G NVMe SSD, 512 GB |
+| Network | Realtek RTL8111/8168 PCI Express gigabit Ethernet (`enp5s0f0`), the host's link to the LAN. The experiment's traffic never reaches it: both VMs meet on the software bridge `lxdbr0` |
+| Graphics | AMD Radeon Vega (Picasso/Raven 2), integrated; unused (the host is headless) |
+
+The raw program sees none of this hardware directly: it sees QEMU's q35 machine, two virtual cores
+of the Ryzen (through KVM), 512 MiB of memory and the virtio-net card.
+
+## The modules
 
 | Module | What it is |
 |--------|------------|
@@ -25,9 +184,9 @@ This release has the layers that do not depend on hardware:
 | `homa_nic` | The frame-device contract: the actor messages every network device speaks |
 | `homa_nic_sim` | A simulated Ethernet switch: many hosts in one program, deterministic loss, delay and reordering, packet capture |
 | `homa_pcap`, `homa_bytes` | pcap files for Wireshark and tcpdump; integers in byte strings |
+| `device_virtio_net` | The virtio-net driver for the raw VM: a supervised frontend speaking `homa_nic`, and a `:device` worker that owns the card and is set up again on every restart. Packaged but not exported (not in `[modules].exports`): it builds only for the fork's raw target |
 
-[SPEC.md](SPEC.md) specifies every module and function. Drivers for real network cards come next
-(SPEC §10.3).
+[SPEC.md](SPEC.md) specifies the released modules and their functions.
 
 ## Layout
 
@@ -35,7 +194,8 @@ This release has the layers that do not depend on hardware:
 |------|------------|
 | [`silica.bom`](silica.bom) | The bill of materials |
 | [`SPEC.md`](SPEC.md) | The specification; it ships in the release |
-| [`src/`](src) | The modules (`homa_*.silica`) and their tests (`*_test.silica`, not shipped) |
+| [`src/`](src) | The modules (`homa_*.silica`, `device_virtio_net.silica`) and their tests (`*_test.silica`, not shipped) |
+| [`raw_vm/`](raw_vm) | The programs that run raw in QEMU, with their expected output, and the runner for the Linux tests |
 | [`templates/`](templates) | Sources of the generated files (below) |
 | [`examples/sim_capture/`](examples/sim_capture) | Two hosts on the simulated switch, with a packet capture |
 | [`tools/expand_types.py`](tools/expand_types.py) | Generates files from `templates/` |
@@ -55,6 +215,9 @@ silica install ../../dist/extension-homa.zip
 silica run . | ../../tools/extract_pcap.sh > capture.pcap
 tcpdump -nn -e -v -r capture.pcap
 ```
+
+The programs in `raw_vm/` are not built by CI: they need the fork's `x86_64-pc_uefi` compiler, QEMU
+with KVM, and for the Linux tests the `homa` VM and the tap device.
 
 ### Generated files
 
