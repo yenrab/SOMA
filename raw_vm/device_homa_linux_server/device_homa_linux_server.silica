@@ -1,0 +1,336 @@
+// device_homa_linux_server: SOMA's Homa node in the raw x86_64-pc_uefi VM serves the Linux kernel's Homa.
+// The raw VM (10.195.214.250, tap silica0 on the bridge lxdbr0) binds Homa port 4000 to an echo app.
+// In the LXD VM homa (10.195.214.165), HomaModule's util/homa_test runs its rtt test against it:
+// 20 calls of 100 bytes, then 20 of 100000 bytes, each run after 10 warm-up calls; homa_test checks each response's length. Linux ARPs
+// for this address and homa_node answers. The 100000-byte calls need grants each way.
+//
+// The app counts the requests by size and answers each with its own body. After the 60th it waits two
+// seconds, so its last response and the client's ACK can finish, prints the counts and exits 0.
+//
+// Run with tools: raw_vm/run_with_linux_client.sh (starts the VM, waits for "serving", runs homa_test).
+// Not a CI program: it needs the raw target and the Linux peer.
+// Every actor is supervised: the frontend, the node and the app as :plain children, the device worker
+// as a :device child.
+// Expected:
+//   serving on port 4000
+//   requests: 30 of 100 bytes, 30 of 100000 bytes, 0 others
+// exit status 0
+use Supervisor;
+use homa_bytes;
+use homa_eth;
+use homa_arp;
+use homa_ipv4;
+use homa_nic;
+use homa_api;
+use homa_node;
+use device_virtio_net;
+impl HomaSup for Supervisor;
+
+fn my_mac() -> int64 {
+    homa_eth@mac(82, 84, 0, 90, 0, 1)
+}
+
+fn my_ip() -> int64 {
+    homa_ipv4@addr(10, 195, 214, 250)
+}
+
+// homa_test's rtt test makes 10 warm-up calls before its count: 2 x (20 + 10).
+fn expected() -> int64 {
+    60
+}
+
+fn counted(st: { node: actor_ref, small: int64, big: int64, other: int64 }, n: int64) -> { node: actor_ref, small: int64, big: int64, other: int64 } {
+    case n == 100 of {
+        true -> { node: st.node, small: st.small + 1, big: st.big, other: st.other };
+        false -> case n == 100000 of {
+            true -> { node: st.node, small: st.small, big: st.big + 1, other: st.other };
+            false -> { node: st.node, small: st.small, big: st.big, other: st.other + 1 }
+        }
+    }
+}
+
+fn app(msg: :go | (:homa_response, int64, string) | (:homa_failed, int64, atom) | (:homa_request, int64, int64, int64, string) | :finish, st: { node: actor_ref, small: int64, big: int64, other: int64 }) -> (:no_reply, { node: actor_ref, small: int64, big: int64, other: int64 }) {
+    sequence proc[concurrency, device_io]
+        next: { node: actor_ref, small: int64, big: int64, other: int64 } <- case msg of {
+            :go -> {
+                _: boolean <- homa_api@bind(st.node, 4000, self());
+                _: atom <- println("serving on port 4000");
+                st
+            };
+            (:homa_request, peer: int64, peer_port: int64, id: int64, body: string) -> {
+                _: boolean <- homa_api@reply(st.node, peer, peer_port, id, body);
+                after: { node: actor_ref, small: int64, big: int64, other: int64 } <- counted(st, length_bytes(body));
+                _: boolean <- case after.small + after.big + after.other == expected() of {
+                    true -> {
+                        _: timer_ref <- send_after(2000, self(), :finish impl ActorMessage {});
+                        true
+                    };
+                    false -> true
+                };
+                after
+            };
+            (:homa_response, tag: int64, body: string) -> st;
+            (:homa_failed, tag: int64, why: atom) -> st;
+            :finish -> {
+                _: atom <- print("requests: ");
+                _: atom <- print_int64(st.small);
+                _: atom <- print(" of 100 bytes, ");
+                _: atom <- print_int64(st.big);
+                _: atom <- print(" of 100000 bytes, ");
+                _: atom <- print_int64(st.other);
+                _: atom <- println(" others");
+                _: boolean <- cast_exit(0);
+                st
+            }
+        }
+    produces
+        pure (:no_reply, next)
+    end
+}
+
+fn add_node(sup: supervisor_ref, nic: actor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :homa_node,
+                agent_type: :worker,
+                initial_state: homa_node@initial(homa_node@default_config(), nic, my_mac(), my_ip()),
+                behavior: homa_node@node,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+fn add_app(sup: supervisor_ref, node: actor_ref) -> actor_ref {
+    sequence
+        added: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :homa_app,
+                agent_type: :worker,
+                initial_state: { node: node, small: 0, big: 0, other: 0 },
+                behavior: app,
+                restart: :temporary,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure added.child
+    end
+}
+
+fn add_nic(sup: supervisor_ref) -> actor_ref {
+    sequence
+        front: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :virtio_net_front,
+                agent_type: :worker,
+                initial_state: device_virtio_net@front_idle(),
+                behavior: device_virtio_net@frontend,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :plain, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {});
+        _: {
+            tag: :child_started | :ok | :children | :count | :child_info | :error,
+            child: actor_ref,
+            status: atom,
+            children: List[
+                {
+                    id: atom,
+                    agent_type: :worker | :supervisor,
+                    child: actor_ref,
+                    restart: :permanent | :temporary | :transient
+                },
+                mem(normal)
+            ],
+            count: int64,
+            child_info: {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                child: actor_ref,
+                restart: :permanent | :temporary | :transient
+            },
+            error: atom
+        } <- call_supervisor(sup, {
+            op: :add_child,
+            child: {
+                id: :device_virtio_net,
+                agent_type: :worker,
+                initial_state: device_virtio_net@idle(),
+                behavior: device_virtio_net@worker,
+                restart: :permanent,
+                shutdown: 0,
+                flavor: :device, state_policy: state_policy(:keep_state_area)
+            }
+        } impl SupervisorMessage {})
+    produces
+        pure front.child
+    end
+}
+
+fn main() -> int64 {
+    sequence proc[concurrency, device_io]
+        _: atom <- start_reporter();
+        sup: supervisor_ref <- spawn_registered_supervisor(HomaSup, 0, :homa_sup, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        nic: actor_ref <- add_nic(sup);
+        node: actor_ref <- add_node(sup, nic);
+        _: boolean <- homa_nic@attach(nic, node, my_mac());
+        a: actor_ref <- add_app(sup, node);
+        _: boolean <- cast(a, :go impl ActorMessage {});
+        code: int64 <- wait_for_exit()
+    produces
+        pure code
+    end
+}
+
+fn init(initial_state: int64) -> (
+    {
+        strategy: :one_for_one | :one_for_all | :rest_for_one,
+        allowed_restart_count: int64,
+        restarts_time_frame: int64
+    },
+    List[
+        {
+            id: atom,
+            agent_type: :worker | :supervisor,
+            initial_state: int64,
+            behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+            restart: :permanent | :temporary | :transient,
+            shutdown: int64,
+            flavor: :plain | :dangerous, state_policy: state_policy
+        },
+        mem(normal)
+    ]
+) {
+    sequence proc[mem(normal)]
+        flags: {
+            strategy: :one_for_one | :one_for_all | :rest_for_one,
+            allowed_restart_count: int64,
+            restarts_time_frame: int64
+        } <- { strategy: :one_for_one, allowed_restart_count: 5, restarts_time_frame: 10 };
+        children: List[
+            {
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            },
+            mem(normal)
+        ] <- empty[{
+                id: atom,
+                agent_type: :worker | :supervisor,
+                initial_state: int64,
+                behavior: fn(msg: int64, state: int64) -> (:reply, int64, int64),
+                restart: :permanent | :temporary | :transient,
+                shutdown: int64,
+                flavor: :plain | :dangerous, state_policy: state_policy
+            }, mem(normal)]()
+    produces
+        pure (flags, children)
+    end
+}
+
+fn region_dump_limit() -> int64 {
+    0
+}
+
+fn report_is_from_root_supervisor(report: string) -> boolean {
+    contains(report, "supervisor_acb:  0x0\n") and contains(report, "homa_sup")
+}
+
+fn reporter(report: string, state: int64) -> (:no_reply, int64) {
+    sequence proc[concurrency, device_io]
+        _: atom <- println_stderr(report);
+        _: boolean <- case report_is_from_root_supervisor(report) of {
+            true -> cast_exit(70);
+            false -> true
+        }
+    produces
+        pure (:no_reply, state)
+    end
+}
+
+fn start_reporter() -> atom {
+    sequence proc[concurrency]
+        reporter_ref: actor_ref <- spawn(0, reporter, stack_policy(0, :keep_last_message), state_policy(:keep_state_area));
+        _: atom <- register_failure_reporter(reporter_ref)
+    produces
+        pure :ok
+    end
+}
