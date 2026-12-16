@@ -143,6 +143,10 @@ emitters treat `:device` as `:plain` for now.
  └────────┴──────────── bridge lxdbr0 (10.195.214.1/24) ────────┘
 ```
 
+> **To run the tests yourself:** [How to set up a machine to run SOMA's tests (Linux)](docs/setup_test_machine_linux.md)
+> covers the packages, the compiler fork's builds, the `homa` VM with Linux Homa, the tap device, and the
+> commands for every test.
+
 Two programs run raw in QEMU (both in [`raw_vm/`](raw_vm)), and each is checked against Linux:
 
 | Test | SOMA side (raw, in QEMU) | Linux side (in the LXD VM `homa`) | Result (2026-12-16) |
@@ -302,6 +306,7 @@ of the Ryzen (through KVM), 512 MiB of memory and the virtio-net card.
 | [`silica.bom`](silica.bom) | The bill of materials |
 | [`SPEC.md`](SPEC.md) | The specification; it ships in the release |
 | [`src/`](src) | The modules (`homa_*.silica`, `device_virtio_net.silica`) and their tests (`*_test.silica`, not shipped) |
+| [`docs/setup_test_machine_linux.md`](docs/setup_test_machine_linux.md) | How to set up a Linux machine to run every test: hosted, raw VM, and against Linux Homa |
 | [`raw_vm/`](raw_vm) | The programs that run raw in QEMU, with their expected output, and the runner for the Linux tests |
 | [`raw_vm/tools/`](raw_vm/tools) | `build_raw.sh` (build a raw-VM program and run it in QEMU), `capture_client.sh` (the client test with a capture in the `homa` VM), `decode_pcap.py` (list and count a capture's Homa packets) |
 | [`templates/`](templates) | Sources of the generated files (below) |
