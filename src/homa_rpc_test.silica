@@ -15,6 +15,7 @@ use homa_bytes;
 use homa_nic;
 use homa_node;
 use homa_api;
+use homa_collect;
 use homa_nic_sim;
 
 fn region_dump_limit() -> int64 {
@@ -98,7 +99,7 @@ fn body_for(tag: int64) -> string {
 
 // ---- applications ----
 
-fn verdict(code: int64, st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+fn verdict(code: int64, st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) {
     sequence proc[concurrency]
         _: boolean <- cast(st.judge, (:verdict, st.scenario, code) impl ActorMessage {})
     produces
@@ -106,15 +107,19 @@ fn verdict(code: int64, st: { role: atom, scenario: atom, node: actor_ref, judge
     end
 }
 
-fn with_pending(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }, pending: int64) -> { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean } {
-    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: pending, done: st.done }
+fn with_pending(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }, pending: int64) -> { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] } {
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: pending, done: st.done, col: st.col }
 }
 
-fn finished(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean } {
-    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: st.pending, done: true }
+fn finished(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) -> { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] } {
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: st.pending, done: true, col: st.col }
 }
 
-fn start_calls(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+fn with_col(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]) -> { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] } {
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: st.pending, done: st.done, col: col }
+}
+
+fn start_calls(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) {
     server: int64 <- homa_ipv4@addr(10, 0, 0, 2);
     sequence proc[concurrency]
         _: timer_ref <- send_after(8000, self(), :timeout impl ActorMessage {});
@@ -126,7 +131,7 @@ fn start_calls(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_r
     end
 }
 
-fn on_response(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }, tag: int64, body: string) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+fn on_response(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }, tag: int64, body: string) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) {
     case body == body_for(tag) of {
         false -> verdict(10 + tag, finished(st));
         true -> case st.pending - 1 == 0 of {
@@ -136,16 +141,22 @@ fn on_response(st: { role: atom, scenario: atom, node: actor_ref, judge: actor_r
     }
 }
 
-fn app(msg: (:homa_response, int64, string) | (:homa_failed, int64, atom) | (:homa_request, int64, int64, int64, string) | (:go, int64) | :timeout, st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }) {
+fn app(msg: (:homa_response_data, int64, int64, int64, string) | (:homa_response_end, int64) | (:homa_failed, int64, atom) | (:homa_request_data, int64, int64, int64, int64, int64, string) | (:homa_request_end, int64, int64, int64) | (:go, int64) | :timeout, st: { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) -> (:no_reply, { role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) {
     case msg of {
         (:go, _n: int64) -> start_calls(st);
-        (:homa_response, tag: int64, body: string) -> on_response(st, tag, body);
+        (:homa_response_data, tag: int64, total: int64, offset: int64, data: string) -> (:no_reply, with_col(st, homa_collect@put(st.col, tag, 0, 0, total, offset, data)));
+        (:homa_response_end, tag: int64) -> {
+            (body: string, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]) <- homa_collect@take(st.col, tag, 0, 0);
+            on_response(with_col(st, col), tag, body)
+        };
         (:homa_failed, tag: int64, _why: atom) -> verdict(20 + tag, finished(st));
-        (:homa_request, peer: int64, peer_port: int64, id: int64, body: string) -> {
+        (:homa_request_data, peer: int64, peer_port: int64, id: int64, total: int64, offset: int64, data: string) -> (:no_reply, with_col(st, homa_collect@put(st.col, peer, peer_port, id, total, offset, data)));
+        (:homa_request_end, peer: int64, peer_port: int64, id: int64) -> {
+            (body: string, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]) <- homa_collect@take(st.col, peer, peer_port, id);
             sequence
                 _: boolean <- homa_api@reply(st.node, peer, peer_port, id, body)
             produces
-                pure (:no_reply, st)
+                pure (:no_reply, with_col(st, col))
             end
         };
         :timeout -> case st.done of {
@@ -166,9 +177,17 @@ fn spawn_node(sim: actor_ref, m: int64, ip: int64) -> actor_ref {
     end
 }
 
+fn no_col() -> List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] <- empty[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
 fn spawn_app(role: atom, scenario: atom, node: actor_ref, judge_ref: actor_ref) -> actor_ref {
     sequence proc[concurrency]
-        a: actor_ref <- spawn({ role: role, scenario: scenario, node: node, judge: judge_ref, pending: 0, done: false }, app, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+        a: actor_ref <- spawn({ role: role, scenario: scenario, node: node, judge: judge_ref, pending: 0, done: false, col: no_col() }, app, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
     produces
         pure a
     end

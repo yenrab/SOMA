@@ -29,7 +29,8 @@
 
 It is meant for Silica programs that own their machine, with no operating system: the network card is driven by Silica code, and the transport is a set of actors above it. This release provides the layers that do not depend on hardware:
 
-- the Homa transport: a host actor (`homa_node`) that carries RPCs for applications (`homa_api`), with unscheduled and granted sending, the SRPT grant scheduler with overcommitment (`homa_grant`), SRPT pacing, reassembly (`homa_incoming`, `homa_outgoing`), and recovery from loss with RESEND, BUSY, RPC_UNKNOWN, ACK and NEED_ACK;
+- the Homa transport: a host actor (`homa_node`) that carries RPCs for applications (`homa_api`), with unscheduled and granted sending, the SRPT grant scheduler with overcommitment (`homa_grant`), SRPT pacing, the record of each incoming and outgoing message (`homa_incoming`, `homa_outgoing`), and recovery from loss with RESEND, BUSY, RPC_UNKNOWN, ACK and NEED_ACK;
+- received bytes handed to the application as they arrive, as the Linux implementation does: the node keeps none of them, and `homa_collect` puts them together for an application that wants whole messages;
 - the packet formats: Ethernet (`homa_eth`), ARP (`homa_arp`), IPv4 (`homa_ipv4`) and Homa (`homa_wire`);
 - the frame-device contract (`homa_nic`), the actor messages every network device speaks;
 - a simulated Ethernet switch (`homa_nic_sim`) that speaks the contract, with deterministic loss, delay and reordering, and packet capture (`homa_pcap`).
@@ -77,7 +78,8 @@ A folder build compiles every `.silica` file under the project folder, `ext/` in
 | `homa_node` | A host's Homa transport (an actor) | none outside (a behaviour) | §4.9, §6.3 |
 | `homa_api` | What applications send to `homa_node` | none outside (casts inside) | §4.10, §6.4 |
 | `homa_grant` | The receiver's grant scheduler (SRPT, overcommitment) | none | §4.11 |
-| `homa_incoming` | An incoming message being reassembled | none | §4.12 |
+| `homa_incoming` | An incoming message: which bytes have come (the node), or the bytes too (an application) | none | §4.12 |
+| `homa_collect` | Whole messages for an application, from the segments the node delivers | none | §4.14, §6.4 |
 | `homa_outgoing` | An outgoing message and what to send next | none | §4.13 |
 | `homa_wire` | Homa packets (Linux layout) | none | §4.5 |
 | `homa_ipv4` | IPv4 headers and checksum | none | §4.4 |
@@ -90,7 +92,7 @@ A folder build compiles every `.silica` file under the project folder, `ext/` in
 
 ### 2.2 Dependencies Between Modules
 
-`homa_bytes` uses nothing. `homa_eth`, `homa_arp`, `homa_ipv4`, `homa_wire`, `homa_pcap`, `homa_incoming` and `homa_outgoing` use `homa_bytes`. `homa_nic`, `homa_api` and `homa_grant` use nothing. `homa_nic_sim` uses `homa_eth`, `homa_bytes`, `homa_nic` and `homa_pcap`. `homa_node` uses `homa_eth`, `homa_arp`, `homa_ipv4`, `homa_wire`, `homa_nic`, `homa_incoming`, `homa_outgoing` and `homa_grant`.
+`homa_bytes` uses nothing. `homa_eth`, `homa_arp`, `homa_ipv4`, `homa_wire`, `homa_pcap`, `homa_incoming` and `homa_outgoing` use `homa_bytes`. `homa_nic`, `homa_api` and `homa_grant` use nothing. `homa_collect` uses `homa_incoming`. `homa_nic_sim` uses `homa_eth`, `homa_bytes`, `homa_nic` and `homa_pcap`. `homa_node` uses `homa_eth`, `homa_arp`, `homa_ipv4`, `homa_wire`, `homa_nic`, `homa_incoming`, `homa_outgoing` and `homa_grant`.
 
 ---
 
@@ -376,7 +378,8 @@ The value is `{ length: int64, granted: int64, prio: int64, ranges: List[{ start
 | Function | Meaning |
 |----------|---------|
 | `none()`, `fresh(length, granted)`, `is_none(m)` | no message; a message of `length` bytes granted to `granted` |
-| `add(m, offset, data) -> (boolean, M)` | the segment at `offset`; `true` when it brought new bytes. Duplicates, empty segments and bytes past the length change nothing |
+| `add(m, offset, data) -> (boolean, M)` | the segment at `offset`, kept; `true` when it brought new bytes. Duplicates, empty segments and bytes past the length change nothing |
+| `note(m, offset, data) -> (string, M)` | the segment's range recorded, its bytes not kept (the node's bookkeeping); the bytes it brought that are new, `""` for none |
 | `received(m)`, `complete(m)` | distinct bytes received; all of them |
 | `gap(m) -> (:gap, int64, int64) \| :none` | the first missing range below the grant |
 | `assemble(m) -> string` | the bytes in order, once complete |
@@ -396,6 +399,15 @@ The value is `{ data: string, length: int64, sent: int64, granted: int64, prio: 
 | `grant(m, offset, prio)` | after a GRANT |
 | `resend(m, offset, length)` | after a RESEND (`length` -1: everything sent); the part already sent is queued again, and the RESEND grants what it asks for |
 | `restart(m, unscheduled)` | send again from the start |
+
+### 4.14 `homa_collect`
+
+The value is `List[{ k1: int64, k2: int64, k3: int64, m: M }, mem(normal)]`, `M` a `homa_incoming` value: the messages still arriving, each under a key. A response's key is `(tag, 0, 0)`; a request's is `(peer, peer_port, id)`.
+
+| Function | Meaning |
+|----------|---------|
+| `put(c, k1, k2, k3, total, offset, data) -> C` | the segment at `offset` of the message with that key, `total` bytes long; a segment it already has changes nothing |
+| `take(c, k1, k2, k3) -> (string, C)` | the message's bytes in order (`""` for a key it does not hold), and `c` without it |
 
 ---
 
@@ -475,30 +487,39 @@ What it does:
 
 ### 6.4 Applications
 
-An application is an actor whose behaviour takes a sum that includes the messages the node sends it:
+An application is an actor whose behaviour takes a sum that includes the messages the node sends it. The node keeps none of the bytes it receives: each packet's new bytes go to the application at once, in any order, and an end message follows the last. The application keeps them, or not, as it chooses; `homa_collect` (§4.14) puts them together for one that wants whole messages.
 
 | Message to the application | Meaning |
 |----------------------------|---------|
-| `(:homa_response, tag: int64, body: string)` | the response to the call with `tag` |
+| `(:homa_response_data, tag: int64, total: int64, offset: int64, data: string)` | bytes of the response to the call with `tag`: `total` in all, these from `offset` |
+| `(:homa_response_end, tag: int64)` | the whole response has come |
 | `(:homa_failed, tag: int64, reason: atom)` | the call failed; `reason` is `:timeout` |
-| `(:homa_request, peer: int64, peer_port: int64, id: int64, body: string)` | a request to a bound port; answer with `homa_api@reply(node, peer, peer_port, id, response)` |
+| `(:homa_request_data, peer: int64, peer_port: int64, id: int64, total: int64, offset: int64, data: string)` | bytes of a request to a bound port |
+| `(:homa_request_end, peer: int64, peer_port: int64, id: int64)` | the whole request has come; answer with `homa_api@reply(node, peer, peer_port, id, response)` |
 
-An echo server:
+A response sent again from its start (after RPC_UNKNOWN) delivers its bytes again; `homa_collect@put` ignores bytes it already has.
+
+An echo server, which needs whole requests and keeps their bytes in `homa_collect`:
 
 ```silica
-fn echo(msg: (:homa_request, int64, int64, int64, string) | (:homa_response, int64, string) | (:homa_failed, int64, atom), node: actor_ref) -> (:no_reply, actor_ref) {
+fn echo(msg: (:homa_request_data, int64, int64, int64, int64, int64, string) | (:homa_request_end, int64, int64, int64) | (:homa_response_data, int64, int64, int64, string) | (:homa_response_end, int64) | (:homa_failed, int64, atom), st: { node: actor_ref, col: C }) -> (:no_reply, { node: actor_ref, col: C }) {
     case msg of {
-        (:homa_request, peer: int64, peer_port: int64, id: int64, body: string) -> {
+        (:homa_request_data, peer: int64, peer_port: int64, id: int64, total: int64, offset: int64, data: string) ->
+            (:no_reply, { node: st.node, col: homa_collect@put(st.col, peer, peer_port, id, total, offset, data) });
+        (:homa_request_end, peer: int64, peer_port: int64, id: int64) -> {
+            (body: string, col: C) <- homa_collect@take(st.col, peer, peer_port, id);
             sequence
-                _: boolean <- homa_api@reply(node, peer, peer_port, id, body)
+                _: boolean <- homa_api@reply(st.node, peer, peer_port, id, body)
             produces
-                pure (:no_reply, node)
+                pure (:no_reply, { node: st.node, col: col })
             end
         };
-        _: atom -> (:no_reply, node)
+        _: atom -> (:no_reply, st)
     }
 }
 ```
+
+`C` is `homa_collect`'s list type (§4.14), written out in full: Silica has no type aliases.
 
 ---
 
@@ -560,7 +581,8 @@ A test is a `*_test.silica` file whose `main` returns `:ok` (`silica test <folde
 | Read a field of a decoded packet without matching the decode result | `case homa_wire@decode(p) of { (:grant, c: ..., g: ...) -> ...; _: atom -> ... }` |
 | Read bytes with `homa_bytes@at` past the end of a string | Check `length_bytes(s)` first, or use the decoders |
 | Put a `buf` or a view in a frame message | Frames are `string` (Silica §12.1.6) |
-| Reply to a request with anything but the peer, peer_port and id of its `:homa_request` | `homa_api@reply(node, peer, peer_port, id, body)` |
+| Reply to a request with anything but the peer, peer_port and id of its `:homa_request_end` | `homa_api@reply(node, peer, peer_port, id, body)` |
+| Expect a message's bytes in order, or each only once | Place each segment by its `offset` (`homa_collect@put` does) |
 | Send more `:tx` messages than the credits received | Count `(:tx_credit, n)` and stop at zero (§6.1) |
 | Treat `sender_id` as the receiver's id | `homa_wire@local_id(sender_id)` |
 | Strip Ethernet padding by hand before IPv4 | `homa_ipv4@decode` cuts the payload to the total length |
@@ -591,6 +613,7 @@ Before 1.0.0 an export may change in a MINOR release. The wire formats of §4.2 
 
 | Version | Change |
 |---------|--------|
+| 0.2.0 | Received bytes go to the application as they arrive (`:homa_response_data`/`:homa_response_end`, `:homa_request_data`/`:homa_request_end` replace `:homa_response` and `:homa_request`); the node keeps none of them. `homa_incoming@note`; `homa_collect` |
 | 0.1.0 | First release: the Homa transport (`homa_node`, `homa_api`, `homa_grant`, `homa_incoming`, `homa_outgoing`), the packet formats (`homa_wire`, `homa_ipv4`, `homa_arp`, `homa_eth`, `homa_bytes`, `homa_pcap`), the device contract (`homa_nic`) and the simulated switch (`homa_nic_sim`) |
 
 ---

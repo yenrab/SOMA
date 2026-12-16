@@ -25,8 +25,9 @@ TYPES = {
     "«CFG»": "{ rtt_bytes: int64, overcommit: int64, max_sched_prio: int64, tick_ms: int64, resend_ticks: int64, timeout_ticks: int64, need_ack_ticks: int64 }",
     "«NS»": "{ cfg: «CFG», dev: actor_ref, mac: int64, ip: int64, up: boolean, credits: int64, arp: List[{ ip: int64, mac: int64 }, mem(normal)], asked: List[int64, mem(normal)], ctrl: List[string, mem(normal)], ident: int64, next_id: int64, next_slot: int64, ports: List[{ port: int64, app: actor_ref }, mem(normal)], rpcs: «RPCS», cutoffs: List[{ ip: int64, version: int64 }, mem(normal)] }",
     "«NM»": "(:link_up, int64, int64) | (:tx_credit, int64) | (:rx, string) | (:link_down, atom) | (:bind, int64, actor_ref) | (:call, int64, int64, int64, string, actor_ref, int64) | (:reply, int64, int64, int64, string) | :tick",
-    "«APP»": "{ role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean }",
-    "«AM»": "(:homa_response, int64, string) | (:homa_failed, int64, atom) | (:homa_request, int64, int64, int64, string) | (:go, int64) | :timeout",
+    "«COL»": "List[{ k1: int64, k2: int64, k3: int64, m: «IN» }, mem(normal)]",
+    "«APP»": "{ role: atom, scenario: atom, node: actor_ref, judge: actor_ref, pending: int64, done: boolean, col: «COL» }",
+    "«AM»": "(:homa_response_data, int64, int64, int64, string) | (:homa_response_end, int64) | (:homa_failed, int64, atom) | (:homa_request_data, int64, int64, int64, int64, int64, string) | (:homa_request_end, int64, int64, int64) | (:go, int64) | :timeout",
 
     "«HS»": "{ role: atom, sim: actor_ref, mac: int64, ip: int64, peer_ip: int64, cache: List[{ ip: int64, mac: int64 }, mem(normal)] }",
     "«IS»": "{ scenario: atom, role: atom, sim: actor_ref, judge: actor_ref, mac: int64, peer_mac: int64, credits: int64, next: int64, total: int64, order: string, want_order: string, want_sum: int64, want_stats: { seen: int64, forwarded: int64, dropped: int64 } }",

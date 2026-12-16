@@ -13,7 +13,7 @@
 
 [package]
 name = "extension-homa"         # the repository and release zip name: letters, digits, - _ .
-version = "0.1.0"                  # the lowest version the next release may take (see README)
+version = "0.2.0"                  # the lowest version the next release may take (see README)
 description = "Homa, the receiver-driven datacenter RPC transport, on IPv4 (protocol 146) in Silica, with the frame-device contract and a simulated switch to test it on."
 license = "Apache-2.0"
 repository = "yenrab/SOMA"   # GitHub owner/name
@@ -27,7 +27,7 @@ effects = []                       # effects the exported functions declare (e.g
 
 [modules]
 source = "src"                     # folder of .silica modules; *_test.silica files stay out of the zip
-exports = ["homa_node", "homa_api", "homa_grant", "homa_incoming", "homa_outgoing", "homa_wire", "homa_ipv4", "homa_arp", "homa_eth", "homa_bytes", "homa_pcap", "homa_nic", "homa_nic_sim"]         # the modules users may `use`; all others are internal
+exports = ["homa_node", "homa_api", "homa_grant", "homa_incoming", "homa_collect", "homa_outgoing", "homa_wire", "homa_ipv4", "homa_arp", "homa_eth", "homa_bytes", "homa_pcap", "homa_nic", "homa_nic_sim"]         # the modules users may `use`; all others are internal
 
 [dependencies]
 # Other extensions this one uses, one `name = "version"` line each. `silica install <name>` adds

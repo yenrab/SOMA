@@ -45,7 +45,7 @@ fn request(size: int64, want: int64) -> string {
     concat(concat(homa_bytes@le32(0), homa_bytes@le32(want)), homa_bytes@zeros(size - 8))
 }
 
-fn ask(st: { node: actor_ref, round: int64 }, tag: int64, size: int64) -> boolean {
+fn ask(st: { node: actor_ref, got: int64 }, tag: int64, size: int64) -> boolean {
     sequence proc[concurrency]
         sent: boolean <- homa_api@call(st.node, linux_ip(), 4000, 40000, request(size, size), self(), tag)
     produces
@@ -60,29 +60,32 @@ fn size_of(tag: int64) -> int64 {
     }
 }
 
-fn app(msg: :go | (:homa_response, int64, string) | (:homa_failed, int64, atom) | (:homa_request, int64, int64, int64, string) | :give_up, st: { node: actor_ref, round: int64 }) -> (:no_reply, { node: actor_ref, round: int64 }) {
+fn app(msg: :go | (:homa_response_data, int64, int64, int64, string) | (:homa_response_end, int64) | (:homa_failed, int64, atom) | (:homa_request_data, int64, int64, int64, int64, int64, string) | (:homa_request_end, int64, int64, int64) | :give_up, st: { node: actor_ref, got: int64 }) -> (:no_reply, { node: actor_ref, got: int64 }) {
     sequence proc[concurrency, device_io]
-        next: { node: actor_ref, round: int64 } <- case msg of {
+        next: { node: actor_ref, got: int64 } <- case msg of {
             :go -> {
                 _: atom <- println("calling 10.195.214.165 port 4000");
                 _: boolean <- ask(st, 1, size_of(1));
                 _: timer_ref <- send_after(30000, self(), :give_up impl ActorMessage {});
                 st
             };
-            (:homa_response, tag: int64, body: string) -> {
+            // This application checks only a response's length, so it keeps none of its bytes: it counts them
+            // as they come and lets them go.
+            (:homa_response_data, tag: int64, total: int64, offset: int64, data: string) -> { node: st.node, got: st.got + length_bytes(data) };
+            (:homa_response_end, tag: int64) -> {
                 _: atom <- print("response ");
                 _: atom <- print_int64(tag);
                 _: atom <- print(": ");
-                _: atom <- print_int64(length_bytes(body));
+                _: atom <- print_int64(st.got);
                 _: atom <- println(" bytes");
-                _: boolean <- case length_bytes(body) == size_of(tag) of {
+                _: boolean <- case st.got == size_of(tag) of {
                     false -> cast_exit(3);
                     true -> case tag == 1 of {
                         true -> ask(st, 2, size_of(2));
                         false -> cast_exit(0)
                     }
                 };
-                { node: st.node, round: tag }
+                { node: st.node, got: 0 }
             };
             (:homa_failed, tag: int64, why: atom) -> {
                 _: atom <- print("call failed: ");
@@ -93,7 +96,8 @@ fn app(msg: :go | (:homa_response, int64, string) | (:homa_failed, int64, atom) 
                 _: boolean <- cast_exit(1);
                 st
             };
-            (:homa_request, peer: int64, peer_port: int64, id: int64, body: string) -> st;
+            (:homa_request_data, peer: int64, peer_port: int64, id: int64, total: int64, offset: int64, data: string) -> st;
+            (:homa_request_end, peer: int64, peer_port: int64, id: int64) -> st;
             :give_up -> {
                 _: atom <- println("no answer from the Linux peer");
                 _: boolean <- cast_exit(2);
@@ -175,7 +179,7 @@ fn add_app(sup: supervisor_ref, node: actor_ref) -> actor_ref {
             child: {
                 id: :homa_app,
                 agent_type: :worker,
-                initial_state: { node: node, round: 0 },
+                initial_state: { node: node, got: 0 },
                 behavior: app,
                 restart: :temporary,
                 shutdown: 0,

@@ -1,0 +1,64 @@
+// homa_collect: whole messages, for an application that wants them. homa_node hands every message to its
+// application as it arrives, one segment at a time ((:homa_response_data, ...) and (:homa_request_data, ...),
+// then an end message; homa_api). An application that keeps the bytes keeps them in its own state, and this
+// module is one way to do it: a list of the messages still arriving, each a homa_incoming value, found by its
+// key. A response's key is (tag, 0, 0); a request's is (peer, peer_port, id).
+//
+//   put(c, k1, k2, k3, total, offset, data)   the segment at offset of the message with that key (total bytes)
+//   take(c, k1, k2, k3) -> (string, c)        the message's bytes in order, and c without it
+//
+// A segment the message already has changes nothing, so segments the node delivers twice (a response sent again
+// from the start after RPC_UNKNOWN) are harmless. take on an end message gives the whole message; on a key it does
+// not hold it gives "" (an empty message has no segments).
+
+use homa_incoming;
+
+export put/7;
+export take/4;
+
+fn put(c: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)], k1: int64, k2: int64, k3: int64, total: int64, offset: int64, data: string) -> List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] {
+    case c.is_nil of {
+        true -> {
+            (_new: boolean, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) <- homa_incoming@add(homa_incoming@fresh(total, total), offset, data);
+            sequence proc[mem(normal)]
+                one: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] <- prepend[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]({ k1: k1, k2: k2, k3: k3, m: m }, c)
+            produces
+                pure one
+            end
+        };
+        false -> case c.head.k1 == k1 and c.head.k2 == k2 and c.head.k3 == k3 of {
+            true -> {
+                (_new: boolean, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) <- homa_incoming@add(c.head.m, offset, data);
+                sequence proc[mem(normal)]
+                    out: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] <- prepend[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]({ k1: k1, k2: k2, k3: k3, m: m }, c.tail)
+                produces
+                    pure out
+                end
+            };
+            false -> {
+                sequence proc[mem(normal)]
+                    out: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] <- prepend[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)](c.head, put(c.tail, k1, k2, k3, total, offset, data))
+                produces
+                    pure out
+                end
+            }
+        }
+    }
+}
+
+fn take(c: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)], k1: int64, k2: int64, k3: int64) -> (string, List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]) {
+    case c.is_nil of {
+        true -> ("", c);
+        false -> case c.head.k1 == k1 and c.head.k2 == k2 and c.head.k3 == k3 of {
+            true -> (homa_incoming@assemble(c.head.m), c.tail);
+            false -> {
+                (body: string, rest: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]) <- take(c.tail, k1, k2, k3);
+                sequence proc[mem(normal)]
+                    out: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] <- prepend[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)](c.head, rest)
+                produces
+                    pure (body, out)
+                end
+            }
+        }
+    }
+}

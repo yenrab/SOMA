@@ -10,7 +10,8 @@
 //   The pacer sends whenever the device has credit: control packets first, then the DATA packet of the
 //   message with the fewest bytes left to send (SRPT).
 //
-//   Receiving. Every DATA packet is reassembled (homa_incoming). After each one the grant scheduler
+//   Receiving. Every DATA packet is recorded (homa_incoming@note) and its new bytes go on to the application at
+//   once; the node keeps only which ranges have come. After each one the grant scheduler
 //   (homa_grant) grants the overcommit messages with the fewest bytes left, each up to rtt_bytes beyond
 //   what has arrived, with scheduled priorities by rank.
 //
@@ -462,11 +463,26 @@ fn schedule(st: { cfg: { rtt_bytes: int64, overcommit: int64, max_sched_prio: in
 
 // ---- receiving ----------------------------------------------------------------------------------
 
-fn tell_app(app: actor_ref, r: { slot: int64, id: int64, client: boolean, peer: int64, peer_port: int64, port: int64, app: actor_ref, tag: int64, phase: atom, silent: int64, out: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, body: string) -> boolean {
+// The node keeps no message bytes it receives: each new segment goes to the application at once, and an end
+// message follows the last, as the Linux implementation hands bytes to the application as they arrive. The
+// application keeps them, or not (homa_collect reassembles for one that wants whole messages). total is the
+// message's length; segments may come in any order, but never twice from one sending.
+fn tell_data(app: actor_ref, r: { slot: int64, id: int64, client: boolean, peer: int64, peer_port: int64, port: int64, app: actor_ref, tag: int64, phase: atom, silent: int64, out: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, total: int64, offset: int64, data: string) -> boolean {
     sequence proc[concurrency]
         sent: boolean <- case r.client of {
-            true -> cast(app, (:homa_response, r.tag, body) impl ActorMessage {});
-            false -> cast(app, (:homa_request, r.peer, r.peer_port, r.id, body) impl ActorMessage {})
+            true -> cast(app, (:homa_response_data, r.tag, total, offset, data) impl ActorMessage {});
+            false -> cast(app, (:homa_request_data, r.peer, r.peer_port, r.id, total, offset, data) impl ActorMessage {})
+        }
+    produces
+        pure sent
+    end
+}
+
+fn tell_end(app: actor_ref, r: { slot: int64, id: int64, client: boolean, peer: int64, peer_port: int64, port: int64, app: actor_ref, tag: int64, phase: atom, silent: int64, out: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }) -> boolean {
+    sequence proc[concurrency]
+        sent: boolean <- case r.client of {
+            true -> cast(app, (:homa_response_end, r.tag) impl ActorMessage {});
+            false -> cast(app, (:homa_request_end, r.peer, r.peer_port, r.id) impl ActorMessage {})
         }
     produces
         pure sent
@@ -481,19 +497,13 @@ fn ack_packet(r: { slot: int64, id: int64, client: boolean, peer: int64, peer_po
     end
 }
 
-// A whole message has arrived: a response goes to the application and the RPC ends with an ACK; a
-// request goes to the application bound to the port, which will reply.
+// A whole message has arrived (its bytes already with the application): the end of a response, and the RPC
+// ends with an ACK; the end of a request, and the application bound to the port will reply.
 fn completed(st: { cfg: { rtt_bytes: int64, overcommit: int64, max_sched_prio: int64, tick_ms: int64, resend_ticks: int64, timeout_ticks: int64, need_ack_ticks: int64 }, dev: actor_ref, mac: int64, ip: int64, up: boolean, credits: int64, arp: List[{ ip: int64, mac: int64 }, mem(normal)], asked: List[int64, mem(normal)], ctrl: List[string, mem(normal)], ident: int64, next_id: int64, next_slot: int64, ports: List[{ port: int64, app: actor_ref }, mem(normal)], rpcs: List[{ slot: int64, id: int64, client: boolean, peer: int64, peer_port: int64, port: int64, app: actor_ref, tag: int64, phase: atom, silent: int64, out: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)], cutoffs: List[{ ip: int64, version: int64 }, mem(normal)] }, r: { slot: int64, id: int64, client: boolean, peer: int64, peer_port: int64, port: int64, app: actor_ref, tag: int64, phase: atom, silent: int64, out: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }) -> { cfg: { rtt_bytes: int64, overcommit: int64, max_sched_prio: int64, tick_ms: int64, resend_ticks: int64, timeout_ticks: int64, need_ack_ticks: int64 }, dev: actor_ref, mac: int64, ip: int64, up: boolean, credits: int64, arp: List[{ ip: int64, mac: int64 }, mem(normal)], asked: List[int64, mem(normal)], ctrl: List[string, mem(normal)], ident: int64, next_id: int64, next_slot: int64, ports: List[{ port: int64, app: actor_ref }, mem(normal)], rpcs: List[{ slot: int64, id: int64, client: boolean, peer: int64, peer_port: int64, port: int64, app: actor_ref, tag: int64, phase: atom, silent: int64, out: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)], cutoffs: List[{ ip: int64, version: int64 }, mem(normal)] } {
-    body: string <- homa_incoming@assemble(r.inn);
+    _: boolean <- tell_end(r.app, r);
     case r.client of {
-        true -> {
-            _: boolean <- tell_app(r.app, r, body);
-            queue_ctrl(drop_rpc(st, r), r.peer, ack_packet(r))
-        };
-        false -> {
-            _: boolean <- tell_app(r.app, r, body);
-            update(st, rpc_with(r, :serving, 0, r.out, r.inn))
-        }
+        true -> queue_ctrl(drop_rpc(st, r), r.peer, ack_packet(r));
+        false -> update(st, rpc_with(r, :serving, 0, r.out, r.inn))
     }
 }
 
@@ -505,7 +515,11 @@ fn data_into(st: { cfg: { rtt_bytes: int64, overcommit: int64, max_sched_prio: i
                 true -> homa_incoming@fresh(d.msg_length, d.incoming);
                 false -> homa_incoming@with_grant(r.inn, d.incoming, r.inn.prio)
             };
-            (_new_bytes: boolean, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) <- homa_incoming@add(started, d.offset, body);
+            (piece: string, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) <- homa_incoming@note(started, d.offset, body);
+            _: boolean <- case length_bytes(piece) > 0 of {
+                true -> tell_data(r.app, r, d.msg_length, d.offset, piece);
+                false -> true
+            };
             r2: { slot: int64, id: int64, client: boolean, peer: int64, peer_port: int64, port: int64, app: actor_ref, tag: int64, phase: atom, silent: int64, out: { data: string, length: int64, sent: int64, granted: int64, prio: int64, rexmit: List[{ start: int64, stop: int64 }, mem(normal)] }, inn: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } } <- rpc_with(r, r.phase, 0, r.out, inn);
             case homa_incoming@complete(inn) of {
                 true -> completed(st, r2);

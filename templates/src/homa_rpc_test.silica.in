@@ -14,6 +14,7 @@ use homa_bytes;
 use homa_nic;
 use homa_node;
 use homa_api;
+use homa_collect;
 use homa_nic_sim;
 
 fn region_dump_limit() -> int64 {
@@ -106,11 +107,15 @@ fn verdict(code: int64, st: «APP») -> (:no_reply, «APP») {
 }
 
 fn with_pending(st: «APP», pending: int64) -> «APP» {
-    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: pending, done: st.done }
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: pending, done: st.done, col: st.col }
 }
 
 fn finished(st: «APP») -> «APP» {
-    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: st.pending, done: true }
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: st.pending, done: true, col: st.col }
+}
+
+fn with_col(st: «APP», col: «COL») -> «APP» {
+    { role: st.role, scenario: st.scenario, node: st.node, judge: st.judge, pending: st.pending, done: st.done, col: col }
 }
 
 fn start_calls(st: «APP») -> (:no_reply, «APP») {
@@ -138,13 +143,19 @@ fn on_response(st: «APP», tag: int64, body: string) -> (:no_reply, «APP») {
 fn app(msg: «AM», st: «APP») -> (:no_reply, «APP») {
     case msg of {
         (:go, _n: int64) -> start_calls(st);
-        (:homa_response, tag: int64, body: string) -> on_response(st, tag, body);
+        (:homa_response_data, tag: int64, total: int64, offset: int64, data: string) -> (:no_reply, with_col(st, homa_collect@put(st.col, tag, 0, 0, total, offset, data)));
+        (:homa_response_end, tag: int64) -> {
+            (body: string, col: «COL») <- homa_collect@take(st.col, tag, 0, 0);
+            on_response(with_col(st, col), tag, body)
+        };
         (:homa_failed, tag: int64, _why: atom) -> verdict(20 + tag, finished(st));
-        (:homa_request, peer: int64, peer_port: int64, id: int64, body: string) -> {
+        (:homa_request_data, peer: int64, peer_port: int64, id: int64, total: int64, offset: int64, data: string) -> (:no_reply, with_col(st, homa_collect@put(st.col, peer, peer_port, id, total, offset, data)));
+        (:homa_request_end, peer: int64, peer_port: int64, id: int64) -> {
+            (body: string, col: «COL») <- homa_collect@take(st.col, peer, peer_port, id);
             sequence
                 _: boolean <- homa_api@reply(st.node, peer, peer_port, id, body)
             produces
-                pure (:no_reply, st)
+                pure (:no_reply, with_col(st, col))
             end
         };
         :timeout -> case st.done of {
@@ -165,9 +176,17 @@ fn spawn_node(sim: actor_ref, m: int64, ip: int64) -> actor_ref {
     end
 }
 
+fn no_col() -> «COL» {
+    sequence proc[mem(normal)]
+        none: «COL» <- empty[{ k1: int64, k2: int64, k3: int64, m: «IN» }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
 fn spawn_app(role: atom, scenario: atom, node: actor_ref, judge_ref: actor_ref) -> actor_ref {
     sequence proc[concurrency]
-        a: actor_ref <- spawn({ role: role, scenario: scenario, node: node, judge: judge_ref, pending: 0, done: false }, app, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
+        a: actor_ref <- spawn({ role: role, scenario: scenario, node: node, judge: judge_ref, pending: 0, done: false, col: no_col() }, app, stack_policy(0, :keep_last_message), state_policy(:keep_state_area))
     produces
         pure a
     end

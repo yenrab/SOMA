@@ -1,11 +1,20 @@
 // homa_api: what an application sends to its host's homa_node. Each helper casts one message and
 // answers what cast answers. The node answers the application with casts of its own:
 //
-//   (:homa_response, tag: int64, body: string)     the response to the call with that tag
+//   (:homa_response_data, tag: int64, total: int64, offset: int64, data: string)
+//                                                   bytes of the response to the call with that tag: total
+//                                                   bytes in all, these from offset
+//   (:homa_response_end, tag: int64)                the whole response has come (an ACK goes to the server)
 //   (:homa_failed, tag: int64, reason: atom)        the call failed (:timeout)
-//   (:homa_request, peer: int64, peer_port: int64, id: int64, body: string)
-//                                                   a request for a port the application is bound to;
-//                                                   answer it with reply/5, passing peer, peer_port, id
+//   (:homa_request_data, peer: int64, peer_port: int64, id: int64, total: int64, offset: int64, data: string)
+//                                                   bytes of a request for a port the application is bound to
+//   (:homa_request_end, peer: int64, peer_port: int64, id: int64)
+//                                                   the whole request has come; answer it with reply/5,
+//                                                   passing peer, peer_port, id
+//
+// The node keeps none of the bytes it receives: they go to the application as each packet brings them, in
+// any order, and the application keeps them or not, as Linux Homa hands its application the bytes of a
+// message. homa_collect puts them together for an application that wants whole messages.
 //
 // An application's behaviour takes a sum that includes the messages it can receive.
 
@@ -32,7 +41,7 @@ fn call(node: actor_ref, dst_ip: int64, dst_port: int64, src_port: int64, body: 
     end
 }
 
-// Answers the request (peer, peer_port, id) of a :homa_request with body.
+// Answers the request (peer, peer_port, id) of a :homa_request_end with body.
 fn reply(node: actor_ref, peer: int64, peer_port: int64, id: int64, body: string) -> boolean {
     sequence proc[concurrency]
         sent: boolean <- cast(node, (:reply, peer, peer_port, id, body) impl ActorMessage {})

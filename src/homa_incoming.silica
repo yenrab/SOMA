@@ -14,6 +14,7 @@ export is_none/1;
 export received/1;
 export complete/1;
 export add/3;
+export note/3;
 export gap/1;
 export assemble/1;
 export with_grant/3;
@@ -135,6 +136,17 @@ fn add(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: in
     case m.length < 0 or offset < 0 or e <= offset or covered(m.ranges, offset, e) of {
         true -> (false, m);
         false -> (true, { length: m.length, granted: max2(m.granted, e), prio: m.prio, ranges: insert_range(m.ranges, offset, e), segs: insert_seg(m.segs, { offset: offset, data: homa_bytes@slice(data, 0, e - offset) }) })
+    }
+}
+
+// What add records, without keeping the bytes: the transport's bookkeeping when the bytes go on to their
+// application as they come. The part of data inside the message ("" when it brings nothing new: a duplicate, an
+// empty segment, bytes past the length), and m with that range recorded; segs is left as it was.
+fn note(m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }, offset: int64, data: string) -> (string, { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] }) {
+    e: int64 <- min2(offset + length_bytes(data), m.length);
+    case m.length < 0 or offset < 0 or e <= offset or covered(m.ranges, offset, e) of {
+        true -> ("", m);
+        false -> (homa_bytes@slice(data, 0, e - offset), { length: m.length, granted: max2(m.granted, e), prio: m.prio, ranges: insert_range(m.ranges, offset, e), segs: m.segs })
     }
 }
 

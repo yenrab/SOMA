@@ -22,6 +22,8 @@ use homa_arp;
 use homa_ipv4;
 use homa_nic;
 use homa_api;
+use homa_collect;
+use homa_incoming;
 use homa_node;
 use device_virtio_net;
 impl HomaSup for Supervisor;
@@ -39,27 +41,32 @@ fn expected() -> int64 {
     60
 }
 
-fn counted(st: { node: actor_ref, small: int64, big: int64, other: int64 }, n: int64) -> { node: actor_ref, small: int64, big: int64, other: int64 } {
+fn counted(st: { node: actor_ref, small: int64, big: int64, other: int64, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }, n: int64) -> { node: actor_ref, small: int64, big: int64, other: int64, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] } {
     case n == 100 of {
-        true -> { node: st.node, small: st.small + 1, big: st.big, other: st.other };
+        true -> { node: st.node, small: st.small + 1, big: st.big, other: st.other, col: st.col };
         false -> case n == 100000 of {
-            true -> { node: st.node, small: st.small, big: st.big + 1, other: st.other };
-            false -> { node: st.node, small: st.small, big: st.big, other: st.other + 1 }
+            true -> { node: st.node, small: st.small, big: st.big + 1, other: st.other, col: st.col };
+            false -> { node: st.node, small: st.small, big: st.big, other: st.other + 1, col: st.col }
         }
     }
 }
 
-fn app(msg: :go | (:homa_response, int64, string) | (:homa_failed, int64, atom) | (:homa_request, int64, int64, int64, string) | :finish, st: { node: actor_ref, small: int64, big: int64, other: int64 }) -> (:no_reply, { node: actor_ref, small: int64, big: int64, other: int64 }) {
+fn app(msg: :go | (:homa_response_data, int64, int64, int64, string) | (:homa_response_end, int64) | (:homa_failed, int64, atom) | (:homa_request_data, int64, int64, int64, int64, int64, string) | (:homa_request_end, int64, int64, int64) | :finish, st: { node: actor_ref, small: int64, big: int64, other: int64, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) -> (:no_reply, { node: actor_ref, small: int64, big: int64, other: int64, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] }) {
     sequence proc[concurrency, device_io]
-        next: { node: actor_ref, small: int64, big: int64, other: int64 } <- case msg of {
+        next: { node: actor_ref, small: int64, big: int64, other: int64, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] } <- case msg of {
             :go -> {
                 _: boolean <- homa_api@bind(st.node, 4000, self());
                 _: atom <- println("serving on port 4000");
                 st
             };
-            (:homa_request, peer: int64, peer_port: int64, id: int64, body: string) -> {
+            // An echo server needs the whole request to send it back, so this application keeps the bytes
+            // itself, in homa_collect, until the request's end comes.
+            (:homa_request_data, peer: int64, peer_port: int64, id: int64, total: int64, offset: int64, data: string) -> { node: st.node, small: st.small, big: st.big, other: st.other, col: homa_collect@put(st.col, peer, peer_port, id, total, offset, data) };
+            (:homa_request_end, peer: int64, peer_port: int64, id: int64) -> {
+                (body: string, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]) <- homa_collect@take(st.col, peer, peer_port, id);
                 _: boolean <- homa_api@reply(st.node, peer, peer_port, id, body);
-                after: { node: actor_ref, small: int64, big: int64, other: int64 } <- counted(st, length_bytes(body));
+                kept: { node: actor_ref, small: int64, big: int64, other: int64, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] } <- { node: st.node, small: st.small, big: st.big, other: st.other, col: col };
+                after: { node: actor_ref, small: int64, big: int64, other: int64, col: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] } <- counted(kept, length_bytes(body));
                 _: boolean <- case after.small + after.big + after.other == expected() of {
                     true -> {
                         _: timer_ref <- send_after(2000, self(), :finish impl ActorMessage {});
@@ -69,7 +76,8 @@ fn app(msg: :go | (:homa_response, int64, string) | (:homa_failed, int64, atom) 
                 };
                 after
             };
-            (:homa_response, tag: int64, body: string) -> st;
+            (:homa_response_data, tag: int64, total: int64, offset: int64, data: string) -> st;
+            (:homa_response_end, tag: int64) -> st;
             (:homa_failed, tag: int64, why: atom) -> st;
             :finish -> {
                 _: atom <- print("requests: ");
@@ -128,6 +136,14 @@ fn add_node(sup: supervisor_ref, nic: actor_ref) -> actor_ref {
     end
 }
 
+fn no_col() -> List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] {
+    sequence proc[mem(normal)]
+        none: List[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)] <- empty[{ k1: int64, k2: int64, k3: int64, m: { length: int64, granted: int64, prio: int64, ranges: List[{ start: int64, stop: int64 }, mem(normal)], segs: List[{ offset: int64, data: string }, mem(normal)] } }, mem(normal)]()
+    produces
+        pure none
+    end
+}
+
 fn add_app(sup: supervisor_ref, node: actor_ref) -> actor_ref {
     sequence
         added: {
@@ -156,7 +172,7 @@ fn add_app(sup: supervisor_ref, node: actor_ref) -> actor_ref {
             child: {
                 id: :homa_app,
                 agent_type: :worker,
-                initial_state: { node: node, small: 0, big: 0, other: 0 },
+                initial_state: { node: node, small: 0, big: 0, other: 0, col: no_col() },
                 behavior: app,
                 restart: :temporary,
                 shutdown: 0,

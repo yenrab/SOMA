@@ -203,7 +203,8 @@ of the Ryzen (through KVM), 512 MiB of memory and the virtio-net card.
 | Module | What it is |
 |--------|------------|
 | `homa_node`, `homa_api` | A host's Homa transport (an actor) and what applications send it: RPCs with unscheduled and granted sending, SRPT grants with overcommitment, SRPT pacing, loss recovery |
-| `homa_grant`, `homa_incoming`, `homa_outgoing` | The pure protocol logic: the grant scheduler, reassembly, what to send next |
+| `homa_grant`, `homa_incoming`, `homa_outgoing` | The pure protocol logic: the grant scheduler, which bytes of a message have come, what to send next |
+| `homa_collect` | Whole messages for an application that wants them: the node hands received bytes to the application as they arrive and keeps none, as Linux Homa does |
 | `homa_wire` | Homa packets, byte for byte as Linux `homa_wire.h` lays them out |
 | `homa_ipv4`, `homa_arp`, `homa_eth` | IPv4 (with its checksum), ARP and Ethernet frames |
 | `homa_nic` | The frame-device contract: the actor messages every network device speaks |
